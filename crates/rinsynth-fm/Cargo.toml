@@ -1,0 +1,8 @@
+[package]
+name = "rinsynth-fm"
+version = "0.1.0"
+edition = "2021"
+description = "4-operator FM synthesis engine for RustInSynth firmwares — pure Rust, host-testable"
+
+[dependencies]
+rinsynth-model = { path = "../rinsynth-model", default-features = false }

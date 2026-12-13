@@ -675,6 +675,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinsynth-fm"
+version = "0.1.0"
+dependencies = [
+ "rinsynth-model",
+]
+
+[[package]]
 name = "rinsynth-fw"
 version = "0.1.0"
 dependencies = [
