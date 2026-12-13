@@ -26,30 +26,34 @@ const NONE: u8 = 0xFF;
 
 /// One algorithm: `mods[op]` lists up to two modulator operator indices
 /// feeding `op`; `carriers` is a bitmask of ops summed to the output.
+/// `norm` = 1/√(carrier count) — equalizes per-voice bus gain so a
+/// 4-carrier patch doesn't push 12 dB more energy than a single-carrier
+/// one into the downstream soft clip.
 struct Alg {
     mods: [[u8; 2]; OPS],
     carriers: u8,
+    norm: f32,
 }
 
 /// Computation order: highest index first, so modulators are always
 /// evaluated before the ops they feed.
 const ALGS: [Alg; 8] = [
     // 0 Cascade: 4→3→2→1
-    Alg { mods: [[1, NONE], [2, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0001 },
+    Alg { mods: [[1, NONE], [2, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0001, norm: 1.0 },
     // 1 Pairs: (4→2) + (3→1)
-    Alg { mods: [[2, NONE], [3, NONE], [NONE, NONE], [NONE, NONE]], carriers: 0b0011 },
+    Alg { mods: [[2, NONE], [3, NONE], [NONE, NONE], [NONE, NONE]], carriers: 0b0011, norm: 0.70711 },
     // 2 Par-Mod: (3+4)→2→1
-    Alg { mods: [[1, NONE], [2, 3], [NONE, NONE], [NONE, NONE]], carriers: 0b0001 },
+    Alg { mods: [[1, NONE], [2, 3], [NONE, NONE], [NONE, NONE]], carriers: 0b0001, norm: 1.0 },
     // 3 Stack+C: 4→3→2, op1 free carrier
-    Alg { mods: [[NONE, NONE], [2, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0011 },
+    Alg { mods: [[NONE, NONE], [2, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0011, norm: 0.70711 },
     // 4 Bcast: 4→{1,2,3}
-    Alg { mods: [[3, NONE], [3, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0111 },
+    Alg { mods: [[3, NONE], [3, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0111, norm: 0.57735 },
     // 5 Duo: 4→3; ops 1,2,3 carriers
-    Alg { mods: [[NONE, NONE], [NONE, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0111 },
+    Alg { mods: [[NONE, NONE], [NONE, NONE], [3, NONE], [NONE, NONE]], carriers: 0b0111, norm: 0.57735 },
     // 6 Add+FM: 4→1, all carriers
-    Alg { mods: [[3, NONE], [NONE, NONE], [NONE, NONE], [NONE, NONE]], carriers: 0b1111 },
+    Alg { mods: [[3, NONE], [NONE, NONE], [NONE, NONE], [NONE, NONE]], carriers: 0b1111, norm: 0.5 },
     // 7 Additive: all four carriers, no FM
-    Alg { mods: [[NONE; 2]; OPS], carriers: 0b1111 },
+    Alg { mods: [[NONE; 2]; OPS], carriers: 0b1111, norm: 0.5 },
 ];
 
 /// Engine-side parameter addressing — the `v=` float is normalized to the
@@ -388,8 +392,9 @@ impl FmEngine {
                     sum += op.out;
                 }
             }
-            // ~-6 dB headroom for the carrier sum, then velocity + master.
-            let s = sum * 0.5 * (0.25 + 0.75 * v.vel) * self.patch.master_volume;
+            // Carrier-count normalization (1/√n), -6 dB headroom, then
+            // velocity + master. Worst-case per-voice peak: 0.5·√n.
+            let s = sum * 0.5 * alg.norm * (0.25 + 0.75 * v.vel) * self.patch.master_volume;
             mix.left += s * v.pan_l;
             mix.right += s * v.pan_r;
         }
@@ -555,6 +560,25 @@ mod tests {
             let peak = render_n(&mut e, 4410);
             assert!(peak > 0.01, "algorithm {alg} produced silence");
         }
+    }
+
+    #[test]
+    fn carrier_sum_normalization_bounds_worst_case() {
+        // Worst case: 4-carrier algorithm, every op at level 1.0, full
+        // velocity, master 1.0 — must stay under the 0.9 soft-clip knee.
+        let mut e = FmEngine::new(1, 44100);
+        let mut p = factory_bank()[0].clone();
+        p.algorithm = 7; // Additive
+        p.master_volume = 1.0;
+        p.ops.iter_mut().for_each(|o| {
+            o.level = 1.0;
+            o.attack = 0.0;
+        });
+        e.apply_preset(&p);
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let peak = render_n(&mut e, 44100);
+        assert!(peak > 0.3, "additive patch went quiet: peak={peak}");
+        assert!(peak < 0.9, "additive patch crosses the clip knee: peak={peak}");
     }
 
     #[test]
