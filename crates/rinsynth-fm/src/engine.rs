@@ -12,6 +12,14 @@ pub const OPS: usize = 4;
 const LUT_SIZE: usize = 2048;
 /// Phase-modulation depth in LUT turns per unit modulator output.
 const MOD_DEPTH: f32 = 1.0;
+
+/// Voice pool is an INLINE array — same rule as the subtractive engine:
+/// a `Vec` over 1 KB lands in octal PSRAM and every per-sample state
+/// access pays the external bus (measured: render spikes >7 ms under
+/// Wi-Fi contention). Same for the 16 KB sine LUT — it lives in a
+/// static so it sits in internal DRAM, populated once.
+const VOICE_POOL: usize = 8;
+static LUT: std::sync::OnceLock<[f32; LUT_SIZE]> = std::sync::OnceLock::new();
 /// Feedback excursion cap in turns (param² × this). ±0.75 turns ≈ ±1.5π —
 /// roughly the DX7's maximum, reached only at full slider throw.
 const FB_MAX_TURNS: f32 = 0.75;
@@ -184,24 +192,28 @@ fn env_secs(p: f32) -> f32 {
 }
 
 pub struct FmEngine {
-    voices: Vec<Voice>,
+    voices: [Voice; VOICE_POOL],
     cap: usize,
     pub patch: FmPatch,
     bend: f32,
     bpm: f32,
     sr: f32,
     age: u32,
-    lut: Vec<f32>,
+    lut: &'static [f32],
 }
 
 impl FmEngine {
     pub fn new(max_voices: usize, sample_rate: u32) -> Self {
-        let lut = (0..LUT_SIZE)
-            .map(|i| (i as f32 / LUT_SIZE as f32 * core::f32::consts::TAU).sin())
-            .collect();
+        let lut = LUT.get_or_init(|| {
+            let mut a = [0.0f32; LUT_SIZE];
+            for (i, s) in a.iter_mut().enumerate() {
+                *s = (i as f32 / LUT_SIZE as f32 * core::f32::consts::TAU).sin();
+            }
+            a
+        });
         Self {
-            voices: vec![Voice::EMPTY; max_voices.max(1)],
-            cap: max_voices.max(1),
+            voices: [Voice::EMPTY; VOICE_POOL],
+            cap: max_voices.max(1).min(VOICE_POOL),
             patch: FmPatch::default(),
             bend: 0.0,
             bpm: 120.0,
@@ -212,8 +224,18 @@ impl FmEngine {
     }
 
     #[inline]
+    #[link_section = ".iram1.text"]
     fn sine(lut: &[f32], turns: f32) -> f32 {
-        let x = turns - turns.floor();
+        // Bounded conditional wraps — fmodf/floorf are soft libm on Xtensa
+        // and cost ~100+ cycles each (same rule as rinsynth-dsp::sine_lut).
+        // turns can reach ~±3.7 with deep modulation + feedback.
+        let mut x = turns;
+        while x >= 1.0 {
+            x -= 1.0;
+        }
+        while x < 0.0 {
+            x += 1.0;
+        }
         let pos = x * LUT_SIZE as f32;
         let i = pos as usize;
         let frac = pos - i as f32;
@@ -327,8 +349,14 @@ impl FmEngine {
         }
     }
 
+    #[link_section = ".iram1.text"]
     pub fn next_sample_stereo(&mut self) -> StereoSample {
-        let alg = &ALGS[self.patch.algorithm.min(ALGS.len() - 1)];
+        // Hoist the algorithm's fields out of .rodata — ALGS lives in
+        // flash, and a dcache miss under Wi-Fi bus contention costs
+        // ~100-200 cycles per access × every op × every sample.
+        let mods = ALGS[self.patch.algorithm.min(ALGS.len() - 1)].mods;
+        let carriers = ALGS[self.patch.algorithm.min(ALGS.len() - 1)].carriers;
+        let norm = ALGS[self.patch.algorithm.min(ALGS.len() - 1)].norm;
         // Quadratic taper: the musical feedback zone lives in the low
         // half of the slider; linear mapping crammed it into ~10%.
         let fb_param = self.patch.feedback.clamp(0.0, 1.0);
@@ -342,6 +370,11 @@ impl FmEngine {
             let mut out = [0.0f32; OPS];
             for i in (0..OPS).rev() {
                 let op = &mut v.ops[i];
+                // Idle ops contribute nothing (env=0 -> out=0): skip the
+                // LUT read + env math — free cycles on light patches.
+                if matches!(op.stage, Stage::Idle) {
+                    continue;
+                }
                 match op.stage {
                     Stage::Attack => {
                         op.env += op.a_inc;
@@ -355,11 +388,21 @@ impl FmEngine {
                         op.env -= op.d_dec;
                         if op.env <= op.sus {
                             op.env = op.sus;
-                            op.stage = Stage::Sustain;
+                            // sus==0 ops are done — Idle frees them. Without
+                            // this they sit in Sustain at env=0 forever:
+                            // silent, still eating polyphony and per-sample
+                            // cost (zombie voices).
+                            op.stage = if op.sus > 0.0 {
+                                Stage::Sustain
+                            } else {
+                                Stage::Idle
+                            };
                         }
                         active_any = true;
                     }
-                    Stage::Sustain => active_any = true,
+                    Stage::Sustain => {
+                        active_any = op.env > 0.0;
+                    }
                     Stage::Release => {
                         op.env -= op.r_dec;
                         if op.env <= 0.0 {
@@ -371,7 +414,7 @@ impl FmEngine {
                     }
                     Stage::Idle => {}
                 }
-                let [m0, m1] = alg.mods[i];
+                let [m0, m1] = mods[i];
                 let mut pm = 0.0;
                 if m0 != NONE {
                     pm += out[m0 as usize];
@@ -385,16 +428,19 @@ impl FmEngine {
                     // chaos threshold ~2×) on the post-envelope tap, so
                     // feedback decays with the note instead of ringing.
                     let fb_in = (op.prev_out + op.prev_out2) * 0.5;
-                    let s = Self::sine(&self.lut, op.phase + phase_mod + fb * fb_in);
+                    let s = Self::sine(self.lut, op.phase + phase_mod + fb * fb_in);
                     op.prev_out2 = op.prev_out;
                     op.prev_out = s * op.env;
                     s
                 } else {
-                    Self::sine(&self.lut, op.phase + phase_mod)
+                    Self::sine(self.lut, op.phase + phase_mod)
                 };
                 op.out = s * op.env * op.level;
                 out[i] = op.out; // modulators read their inputs from here
-                op.phase = (op.phase + op.inc) % 1.0;
+                op.phase += op.inc;
+                while op.phase >= 1.0 {
+                    op.phase -= 1.0;
+                }
             }
             if !active_any {
                 v.active = false;
@@ -402,7 +448,7 @@ impl FmEngine {
             }
             let mut sum = 0.0;
             for (i, op) in v.ops.iter().enumerate() {
-                if alg.carriers & (1 << i) != 0 {
+                if carriers & (1 << i) != 0 {
                     sum += op.out;
                 }
             }
@@ -412,7 +458,7 @@ impl FmEngine {
             // Velocity is quadratic with a small floor: soft playing is
             // ~17 dB down from full instead of ~12, so ghost notes ghost.
             let vel = 0.15 + 0.85 * v.vel * v.vel;
-            let s = sum * 0.30 * alg.norm * vel * self.patch.master_volume;
+            let s = sum * 0.30 * norm * vel * self.patch.master_volume;
             mix.left += s * v.pan_l;
             mix.right += s * v.pan_r;
         }
