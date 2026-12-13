@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/rinsynth-model", "crates/rinsynth-dsp"]
+members = ["crates/rinsynth-model", "crates/rinsynth-dsp", "crates/rinsynth-fw"]

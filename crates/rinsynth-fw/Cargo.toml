@@ -1,0 +1,12 @@
+[package]
+name = "rinsynth-fw"
+version = "0.1.0"
+edition = "2021"
+description = "Host-testable firmware framework: control transport, MIDI decode, navigation, block render policies"
+
+[dependencies]
+log = "0.4"
+rinsynth-model = { path = "../rinsynth-model", default-features = false }
+
+[dev-dependencies]
+rinsynth-dsp = { path = "../rinsynth-dsp" }

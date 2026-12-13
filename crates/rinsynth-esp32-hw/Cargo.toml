@@ -1,0 +1,17 @@
+[package]
+name = "rinsynth-esp32-hw"
+version = "0.1.0"
+edition = "2021"
+description = "ESP32-S3 hardware adapters shared by RustInSynth firmwares: SH1106 OLED, encoder/buttons, WS2812, Wi-Fi+HTTP+WS, USB-MIDI host/device, OTA"
+
+[workspace]
+
+[dependencies]
+log = "0.4"
+anyhow = "1"
+rinsynth-model = { path = "../rinsynth-model", default-features = false }
+rinsynth-fw = { path = "../rinsynth-fw" }
+esp-idf-sys = { version = "0.38", features = ["native"] }
+esp-idf-hal = "0.47"
+esp-idf-svc = "0.53"
+embedded-svc = "0.28"
