@@ -12,6 +12,9 @@ pub const OPS: usize = 4;
 const LUT_SIZE: usize = 2048;
 /// Phase-modulation depth in LUT turns per unit modulator output.
 const MOD_DEPTH: f32 = 1.0;
+/// Feedback excursion cap in turns (param² × this). ±0.75 turns ≈ ±1.5π —
+/// roughly the DX7's maximum, reached only at full slider throw.
+const FB_MAX_TURNS: f32 = 0.75;
 const BEND_SEMITONES: f32 = 2.0;
 
 /// Coarse frequency ratios per operator — index 0..15 comes from the UI.
@@ -87,7 +90,9 @@ struct OpState {
     phase: f32,
     inc: f32,
     out: f32,
+    /// Feedback history: y[n-1], y[n-2] — DX7-style two-sample average.
     prev_out: f32,
+    prev_out2: f32,
     stage: Stage,
     env: f32,
     a_inc: f32,
@@ -104,6 +109,7 @@ impl OpState {
         inc: 0.0,
         out: 0.0,
         prev_out: 0.0,
+        prev_out2: 0.0,
         stage: Stage::Idle,
         env: 0.0,
         a_inc: 0.0,
@@ -323,7 +329,10 @@ impl FmEngine {
 
     pub fn next_sample_stereo(&mut self) -> StereoSample {
         let alg = &ALGS[self.patch.algorithm.min(ALGS.len() - 1)];
-        let fb = self.patch.feedback.clamp(0.0, 1.0) * 2.0;
+        // Quadratic taper: the musical feedback zone lives in the low
+        // half of the slider; linear mapping crammed it into ~10%.
+        let fb_param = self.patch.feedback.clamp(0.0, 1.0);
+        let fb = fb_param * fb_param * FB_MAX_TURNS;
         let mut mix = StereoSample::ZERO;
         for v in self.voices[..self.cap].iter_mut() {
             if !v.active {
@@ -372,8 +381,13 @@ impl FmEngine {
                 }
                 let phase_mod = pm * MOD_DEPTH;
                 let s = if i == OPS - 1 && fb > 0.0 {
-                    let s = Self::sine(&self.lut, op.phase + phase_mod + fb * op.prev_out);
-                    op.prev_out = s;
+                    // Yamaha-style loop: two-sample average (delays the
+                    // chaos threshold ~2×) on the post-envelope tap, so
+                    // feedback decays with the note instead of ringing.
+                    let fb_in = (op.prev_out + op.prev_out2) * 0.5;
+                    let s = Self::sine(&self.lut, op.phase + phase_mod + fb * fb_in);
+                    op.prev_out2 = op.prev_out;
+                    op.prev_out = s * op.env;
                     s
                 } else {
                     Self::sine(&self.lut, op.phase + phase_mod)
@@ -621,6 +635,27 @@ mod tests {
         let four = render_n(&mut e, 44100 / 5);
         assert!(four > 0.3, "chord went quiet: {four}");
         assert!(four < 2.1, "4-voice additive chord unbounded: {four}");
+    }
+
+    #[test]
+    fn feedback_changes_output_and_stays_finite() {
+        let mut e = FmEngine::new(1, 44100);
+        let mut p = factory_bank()[0].clone();
+        p.ops.iter_mut().for_each(|o| o.attack = 0.0);
+        e.apply_preset(&p);
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let dry = render_n(&mut e, 22050);
+        e.receive_event(SynthEvent::note_off(60));
+        render_n(&mut e, 44100);
+        e.set_param(FmParam::Feedback, 0.5);
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let wet = render_n(&mut e, 22050);
+        assert!(wet.is_finite() && wet < 2.0, "feedback blew up: wet={wet}");
+        assert!((wet - dry).abs() > 0.001, "feedback inaudible: {dry} vs {wet}");
+        e.set_param(FmParam::Feedback, 1.0);
+        render_n(&mut e, 22050);
+        let maxed = render_n(&mut e, 22050);
+        assert!(maxed.is_finite(), "maxed feedback diverged");
     }
 
     #[test]
