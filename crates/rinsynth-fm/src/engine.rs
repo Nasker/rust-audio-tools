@@ -12,6 +12,11 @@ pub const OPS: usize = 4;
 const LUT_SIZE: usize = 2048;
 /// Phase-modulation depth in LUT turns per unit modulator output.
 const MOD_DEPTH: f32 = 1.0;
+/// Stage-machine granularity: envelopes advance per sample via `env_step`,
+/// but Attack→Decay→Sustain→Idle transitions are only checked every
+/// 64 samples (~1.45 ms — the same control-rate trick as the subtractive
+/// engine's CONTROL_DIV).
+const CONTROL_TICK: u8 = 64;
 
 /// Voice pool is an INLINE array — same rule as the subtractive engine:
 /// a `Vec` over 1 KB lands in octal PSRAM and every per-sample state
@@ -103,6 +108,10 @@ struct OpState {
     prev_out2: f32,
     stage: Stage,
     env: f32,
+    /// Per-sample envelope increment — the stage machine only runs once
+    /// per CONTROL_TICK samples (stage transitions are inaudible at that
+    /// granularity); the per-sample cost is one add + clamp.
+    env_step: f32,
     a_inc: f32,
     d_dec: f32,
     sus: f32,
@@ -120,6 +129,7 @@ impl OpState {
         prev_out2: 0.0,
         stage: Stage::Idle,
         env: 0.0,
+        env_step: 0.0,
         a_inc: 0.0,
         d_dec: 0.0,
         sus: 0.0,
@@ -199,6 +209,7 @@ pub struct FmEngine {
     bpm: f32,
     sr: f32,
     age: u32,
+    tick: u8,
     lut: &'static [f32],
 }
 
@@ -219,6 +230,7 @@ impl FmEngine {
             bpm: 120.0,
             sr: sample_rate as f32,
             age: 0,
+            tick: 0,
             lut,
         }
     }
@@ -237,10 +249,12 @@ impl FmEngine {
             x += 1.0;
         }
         let pos = x * LUT_SIZE as f32;
-        let i = pos as usize;
+        let i = pos as usize; // x ∈ [0,1) => i ≤ LUT_SIZE-1
         let frac = pos - i as f32;
-        let a = lut[i % LUT_SIZE];
-        let b = lut[(i + 1) % LUT_SIZE];
+        // SAFETY: x is wrapped to [0,1) above, so i < LUT_SIZE and
+        // (i+1)&mask wraps the final entry to index 0.
+        let a = unsafe { *lut.get_unchecked(i) };
+        let b = unsafe { *lut.get_unchecked((i + 1) & (LUT_SIZE - 1)) };
         a + (b - a) * frac
     }
 
@@ -260,6 +274,13 @@ impl FmEngine {
             op.r_sec = env_secs(patch.op_release[i]);
             op.level = patch.op_level[i].clamp(0.0, 1.0);
             op.inc = v.freq * mult * RATIOS[patch.op_ratio[i].min(15) as usize] / sr;
+            // Keep the step consistent if a patch lands mid-note.
+            op.env_step = match op.stage {
+                Stage::Attack => op.a_inc,
+                Stage::Decay => -op.d_dec,
+                Stage::Release => -op.r_dec,
+                _ => 0.0,
+            };
         }
     }
 
@@ -322,6 +343,7 @@ impl FmEngine {
         for op in v.ops.iter_mut() {
             op.stage = Stage::Attack;
             op.env = 0.0;
+            op.env_step = op.a_inc;
         }
     }
 
@@ -332,6 +354,7 @@ impl FmEngine {
                     if op.stage != Stage::Idle {
                         op.stage = Stage::Release;
                         op.r_dec = op.env / (op.r_sec * self.sr).max(1.0);
+                        op.env_step = -op.r_dec;
                     }
                 }
             }
@@ -361,6 +384,9 @@ impl FmEngine {
         // half of the slider; linear mapping crammed it into ~10%.
         let fb_param = self.patch.feedback.clamp(0.0, 1.0);
         let fb = fb_param * fb_param * FB_MAX_TURNS;
+        let do_fb = fb > 0.0;
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick % CONTROL_TICK == 0;
         let mut mix = StereoSample::ZERO;
         for v in self.voices[..self.cap].iter_mut() {
             if !v.active {
@@ -370,60 +396,57 @@ impl FmEngine {
             let mut out = [0.0f32; OPS];
             for i in (0..OPS).rev() {
                 let op = &mut v.ops[i];
-                // Idle ops contribute nothing (env=0 -> out=0): skip the
-                // LUT read + env math — free cycles on light patches.
-                if matches!(op.stage, Stage::Idle) {
-                    continue;
-                }
-                match op.stage {
-                    Stage::Attack => {
-                        op.env += op.a_inc;
-                        if op.env >= 1.0 {
+                // Envelope stage transitions — once per CONTROL_TICK; the
+                // per-sample cost is only `env += env_step` + clamp below.
+                if tick {
+                    match op.stage {
+                        Stage::Attack if op.env >= 1.0 => {
                             op.env = 1.0;
                             op.stage = Stage::Decay;
+                            op.env_step = -op.d_dec;
                         }
-                        active_any = true;
-                    }
-                    Stage::Decay => {
-                        op.env -= op.d_dec;
-                        if op.env <= op.sus {
+                        Stage::Decay if op.env <= op.sus => {
                             op.env = op.sus;
-                            // sus==0 ops are done — Idle frees them. Without
-                            // this they sit in Sustain at env=0 forever:
-                            // silent, still eating polyphony and per-sample
-                            // cost (zombie voices).
+                            // sus==0 ops are done — Idle frees them (zombie
+                            // voices otherwise sit at env=0 forever, still
+                            // burning polyphony and per-sample cost).
                             op.stage = if op.sus > 0.0 {
                                 Stage::Sustain
                             } else {
                                 Stage::Idle
                             };
+                            op.env_step = 0.0;
                         }
-                        active_any = true;
-                    }
-                    Stage::Sustain => {
-                        active_any = op.env > 0.0;
-                    }
-                    Stage::Release => {
-                        op.env -= op.r_dec;
-                        if op.env <= 0.0 {
+                        Stage::Release if op.env <= 0.0 => {
                             op.env = 0.0;
                             op.stage = Stage::Idle;
-                        } else {
-                            active_any = true;
+                            op.env_step = 0.0;
                         }
+                        _ => {}
                     }
-                    Stage::Idle => {}
                 }
+                // Idle ops contribute nothing; level==0 ops produce out=0
+                // (nothing as carrier OR modulator input); env<-66dB means
+                // inaudible — all three skip the LUT read + math entirely.
+                if matches!(op.stage, Stage::Idle)
+                    || op.level <= 0.0
+                    || (op.env < 0.0005 && !matches!(op.stage, Stage::Attack))
+                {
+                    continue;
+                }
+                op.env = (op.env + op.env_step).clamp(0.0, 1.0);
+                active_any = true;
                 let [m0, m1] = mods[i];
                 let mut pm = 0.0;
+                // SAFETY: ALGS only contains modulator indices < OPS.
                 if m0 != NONE {
-                    pm += out[m0 as usize];
+                    pm += unsafe { *out.get_unchecked(m0 as usize) };
                 }
                 if m1 != NONE {
-                    pm += out[m1 as usize];
+                    pm += unsafe { *out.get_unchecked(m1 as usize) };
                 }
                 let phase_mod = pm * MOD_DEPTH;
-                let s = if i == OPS - 1 && fb > 0.0 {
+                let s = if i == OPS - 1 && do_fb {
                     // Yamaha-style loop: two-sample average (delays the
                     // chaos threshold ~2×) on the post-envelope tap, so
                     // feedback decays with the note instead of ringing.
@@ -447,9 +470,9 @@ impl FmEngine {
                 continue;
             }
             let mut sum = 0.0;
-            for (i, op) in v.ops.iter().enumerate() {
+            for (i, o) in out.iter().enumerate() {
                 if carriers & (1 << i) != 0 {
-                    sum += op.out;
+                    sum += o;
                 }
             }
             // Static gain staging — no dynamic bus ducking (audibly pumps
@@ -580,6 +603,7 @@ impl FmEngine {
         for op in v.ops.iter_mut() {
             op.stage = Stage::Release;
             op.r_dec = op.env / (0.15 * self.sr).max(1.0); // ~150 ms forced fade
+            op.env_step = -op.r_dec;
         }
         Some(note)
     }
