@@ -398,7 +398,7 @@ impl FmEngine {
             // Velocity is quadratic with a small floor: soft playing is
             // ~17 dB down from full instead of ~12, so ghost notes ghost.
             let vel = 0.15 + 0.85 * v.vel * v.vel;
-            let s = sum * 0.35 * alg.norm * vel * self.patch.master_volume;
+            let s = sum * 0.30 * alg.norm * vel * self.patch.master_volume;
             mix.left += s * v.pan_l;
             mix.right += s * v.pan_r;
         }
