@@ -186,9 +186,6 @@ pub struct FmEngine {
     sr: f32,
     age: u32,
     lut: Vec<f32>,
-    /// Smoothed 1/√(active voices) bus normalizer — chords duck so the
-    /// compound doesn't cross the downstream soft-clip knee.
-    bus_gain: f32,
 }
 
 impl FmEngine {
@@ -205,7 +202,6 @@ impl FmEngine {
             sr: sample_rate as f32,
             age: 0,
             lut,
-            bus_gain: 1.0,
         }
     }
 
@@ -329,7 +325,6 @@ impl FmEngine {
         let alg = &ALGS[self.patch.algorithm.min(ALGS.len() - 1)];
         let fb = self.patch.feedback.clamp(0.0, 1.0) * 2.0;
         let mut mix = StereoSample::ZERO;
-        let mut n_active = 0usize;
         for v in self.voices[..self.cap].iter_mut() {
             if !v.active {
                 continue;
@@ -391,29 +386,22 @@ impl FmEngine {
                 v.active = false;
                 continue;
             }
-            n_active += 1;
             let mut sum = 0.0;
             for (i, op) in v.ops.iter().enumerate() {
                 if alg.carriers & (1 << i) != 0 {
                     sum += op.out;
                 }
             }
-            // Carrier-count normalization (1/√n), -6 dB headroom, then
-            // velocity + master. Worst-case per-voice peak: 0.5·√n.
+            // Static gain staging — no dynamic bus ducking (audibly pumps
+            // on sustained chords; learned on the subtractive engine too).
+            // -9 dB per-voice headroom + 1/√n carrier normalization.
             // Velocity is quadratic with a small floor: soft playing is
             // ~17 dB down from full instead of ~12, so ghost notes ghost.
             let vel = 0.15 + 0.85 * v.vel * v.vel;
-            let s = sum * 0.5 * alg.norm * vel * self.patch.master_volume;
+            let s = sum * 0.35 * alg.norm * vel * self.patch.master_volume;
             mix.left += s * v.pan_l;
             mix.right += s * v.pan_r;
         }
-        // Polyphony bus normalizer: smooth toward 1/√n_active so stacked
-        // voices duck instead of saturating. One-pole @ ~23 ms — fast
-        // enough to catch a chord, slow enough to avoid zipper noise.
-        let target = 1.0 / (n_active.max(1) as f32).sqrt();
-        self.bus_gain += (target - self.bus_gain) * 0.001;
-        mix.left *= self.bus_gain;
-        mix.right *= self.bus_gain;
         mix
     }
 
@@ -614,7 +602,9 @@ mod tests {
     }
 
     #[test]
-    fn polyphony_ducks_instead_of_clipping() {
+    fn polyphony_sum_stays_bounded() {
+        // Static staging: 4 full-tilt additive voices must stay under the
+        // pre-norm worst case (~2.8) — the dimmer is per-voice, no ducking.
         let mut e = FmEngine::new(4, 44100);
         let mut p = factory_bank()[0].clone();
         p.algorithm = 7; // Additive — worst case
@@ -625,15 +615,12 @@ mod tests {
             o.sustain = 1.0;
         });
         e.apply_preset(&p);
-        e.receive_event(SynthEvent::note_on_midi(60, 127));
-        render_n(&mut e, 44100); // converge bus at n=1
-        for n in [64, 67, 71] {
+        for n in [60, 64, 67, 71] {
             e.receive_event(SynthEvent::note_on_midi(n, 127));
         }
-        render_n(&mut e, 44100); // converge bus at n=4 → 0.5
         let four = render_n(&mut e, 44100 / 5);
-        assert!(four > 0.3, "ducked chord went quiet: {four}");
-        assert!(four < 1.6, "4-voice additive chord still saturates: {four}");
+        assert!(four > 0.3, "chord went quiet: {four}");
+        assert!(four < 2.1, "4-voice additive chord unbounded: {four}");
     }
 
     #[test]
