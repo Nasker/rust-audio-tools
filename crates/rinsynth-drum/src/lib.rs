@@ -14,6 +14,7 @@ mod fx;
 mod models;
 mod sample;
 mod sequencer;
+mod strip;
 
 use rinsynth_model::types::{SampleRate, StereoSample};
 
@@ -21,6 +22,7 @@ pub use fx::FxKind;
 pub use sample::SampleVoice;
 pub use sample::MAX_SAMPLES;
 pub use sequencer::{Pattern, Sequencer, StepFires, Transport, PATTERN_COUNT, STEPS};
+pub use strip::{ChannelStrip, DType, FMode};
 
 use models::{Bell, Clap, Cymbal, DrumVoice, Hat, Kick, Rim, Ride, Snare, Tom};
 
@@ -109,6 +111,8 @@ impl Part {
 
 /// Per-part generic controls, all normalized 0..1 (pan 0..1 = L..R).
 /// `tone` is model-specific color; the models document their mapping.
+/// The channel-strip fields are wire enums: `fmode`/`dtype` 0=off, see
+/// `strip::{FMode,DType}`; `fcut`/`fres`/`drv`/`dmix` are normalized.
 #[derive(Clone, Copy)]
 pub struct PartParams {
     pub tune: f32,
@@ -117,6 +121,12 @@ pub struct PartParams {
     pub level: f32,
     pub pan: f32,
     pub send: f32,
+    pub fmode: u8,
+    pub fcut: f32,
+    pub fres: f32,
+    pub dtype: u8,
+    pub drv: f32,
+    pub dmix: f32,
 }
 
 impl Default for PartParams {
@@ -128,6 +138,12 @@ impl Default for PartParams {
             level: 0.8,
             pan: 0.5,
             send: 0.0,
+            fmode: 0,
+            fcut: 1.0,
+            fres: 0.0,
+            dtype: 0,
+            drv: 0.5,
+            dmix: 1.0,
         }
     }
 }
@@ -146,6 +162,12 @@ pub enum PartParam {
     Level,
     Pan,
     Send,
+    FMode,
+    FCut,
+    FRes,
+    DType,
+    Drv,
+    DMix,
 }
 
 impl PartParam {
@@ -157,6 +179,12 @@ impl PartParam {
             "level" | "lvl" => PartParam::Level,
             "pan" => PartParam::Pan,
             "send" => PartParam::Send,
+            "fmode" => PartParam::FMode,
+            "fcut" => PartParam::FCut,
+            "fres" => PartParam::FRes,
+            "dtype" => PartParam::DType,
+            "drv" => PartParam::Drv,
+            "dmix" => PartParam::DMix,
             _ => return None,
         })
     }
@@ -258,6 +286,7 @@ struct PartSlot {
     sample: SampleVoice,
     engine: EngineKind,
     params: PartParams,
+    strip: strip::ChannelStrip,
 }
 
 /// The whole machine: parts + mixer + send FX + sequencer.
@@ -285,6 +314,7 @@ impl DrumEngine {
                     sample: SampleVoice::new(sample_rate),
                     engine: EngineKind::Model,
                     params: PartParams::default(),
+                    strip: strip::ChannelStrip::new(sample_rate),
                 }
             }),
             seq: Sequencer::new(sample_rate),
@@ -342,6 +372,12 @@ impl DrumEngine {
             PartParam::Level => p.level = v.clamp(0.0, 1.0),
             PartParam::Pan => p.pan = v.clamp(0.0, 1.0),
             PartParam::Send => p.send = v.clamp(0.0, 1.0),
+            PartParam::FMode => p.fmode = v as u8 % 5,
+            PartParam::FCut => p.fcut = v.clamp(0.0, 1.0),
+            PartParam::FRes => p.fres = v.clamp(0.0, 1.0),
+            PartParam::DType => p.dtype = v as u8 % 5,
+            PartParam::Drv => p.drv = v.clamp(0.0, 1.0),
+            PartParam::DMix => p.dmix = v.clamp(0.0, 1.0),
         }
     }
 
@@ -414,11 +450,18 @@ impl DrumEngine {
             let angle = slot.params.pan * std::f32::consts::FRAC_PI_2;
             let (gl, gr) = (angle.cos() * slot.params.level, angle.sin() * slot.params.level);
             let send_g = slot.params.send;
+            let strip_on = slot.strip.active(&slot.params);
+            if strip_on {
+                slot.strip.sync(&slot.params);
+            }
             for (o, w) in out.iter_mut().zip(send.iter_mut()) {
-                let v = match slot.engine {
+                let mut v = match slot.engine {
                     EngineKind::Model => slot.voice.next_sample(),
                     EngineKind::Sample => slot.sample.next_sample(),
                 };
+                if strip_on {
+                    v = slot.strip.process(v, &slot.params);
+                }
                 if v == 0.0 {
                     continue;
                 }

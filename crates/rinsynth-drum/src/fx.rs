@@ -12,7 +12,11 @@ pub enum FxKind {
     Off,
     Delay,
     Reverb,
+    /// Tube — the general "dist" slot.
     Distortion,
+    Fuzz,
+    Crush,
+    Fold,
     Chorus,
 }
 
@@ -23,6 +27,9 @@ impl FxKind {
             FxKind::Delay => "delay",
             FxKind::Reverb => "reverb",
             FxKind::Distortion => "dist",
+            FxKind::Fuzz => "fuzz",
+            FxKind::Crush => "crush",
+            FxKind::Fold => "fold",
             FxKind::Chorus => "chorus",
         }
     }
@@ -31,7 +38,10 @@ impl FxKind {
         match s {
             "delay" => FxKind::Delay,
             "reverb" | "verb" => FxKind::Reverb,
-            "dist" | "distortion" => FxKind::Distortion,
+            "dist" | "distortion" | "tube" => FxKind::Distortion,
+            "fuzz" => FxKind::Fuzz,
+            "crush" | "bitcrush" => FxKind::Crush,
+            "fold" => FxKind::Fold,
             "chorus" => FxKind::Chorus,
             _ => FxKind::Off,
         }
@@ -120,11 +130,19 @@ impl SendFx {
         let mut c = Chorus::new(self.sr);
         c.set_param_slew(true);
         c.set_mods(0.8, 0.4, 1.0);
+        t.set_type(match kind {
+            FxKind::Fuzz => DistortionType::Fuzz,
+            FxKind::Crush => DistortionType::Bitcrush,
+            FxKind::Fold => DistortionType::Fold,
+            _ => DistortionType::Tube,
+        });
         self.slots[slot] = match kind {
             FxKind::Off => FxSlot::Off,
             FxKind::Delay => FxSlot::Delay(d),
             FxKind::Reverb => FxSlot::Reverb(r),
-            FxKind::Distortion => FxSlot::Dist(t),
+            FxKind::Distortion | FxKind::Fuzz | FxKind::Crush | FxKind::Fold => {
+                FxSlot::Dist(t)
+            }
             FxKind::Chorus => FxSlot::Chorus(c),
         };
     }
@@ -133,7 +151,12 @@ impl SendFx {
         match self.slots.get(slot) {
             Some(FxSlot::Delay(_)) => FxKind::Delay,
             Some(FxSlot::Reverb(_)) => FxKind::Reverb,
-            Some(FxSlot::Dist(_)) => FxKind::Distortion,
+            Some(FxSlot::Dist(d)) => match d.dtype() {
+                DistortionType::Fuzz => FxKind::Fuzz,
+                DistortionType::Bitcrush => FxKind::Crush,
+                DistortionType::Fold => FxKind::Fold,
+                DistortionType::Tube => FxKind::Distortion,
+            },
             Some(FxSlot::Chorus(_)) => FxKind::Chorus,
             _ => FxKind::Off,
         }
