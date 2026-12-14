@@ -70,6 +70,14 @@ const LEVEL_THRESH: f32 = 1120.0 / 16777216.0;
 const BEND_SEMITONES: f32 = 2.0;
 /// Q24 logfreq units per bend unit: ±2 semitones over ±1.0.
 const BEND_Q24: f32 = 16777216.0 * BEND_SEMITONES / 12.0;
+/// Live-param slew times: the master gain (patch volume × CC7) ramps
+/// full-range over ~30 ms and the FX wet gates over ~15 ms, both at
+/// 64-sample-chunk granularity (~1.5 ms — inaudible steps).
+const MASTER_GAIN_SLEW_SECS: f32 = 0.030;
+const FX_GATE_SLEW_SECS: f32 = 0.015;
+/// msfa pitchmoddepth ceiling ((99 * 165) >> 6) — the wheel/aftertouch
+/// mod source interpolates the applied depth toward it.
+const PITCHMODDEPTH_MAX: f32 = ((99 * 165) >> 6) as f32;
 
 // ---------------------------------------------------------------------------
 // Lookup helpers — copied from engine.rs (it is frozen; these are private
@@ -831,6 +839,9 @@ impl Dx7OpState {
 #[derive(Clone, Copy)]
 struct Dx7VoiceState {
     active: bool,
+    /// Sustain pedal (CC64): set by note_off while the pedal is down;
+    /// the envelope keeps ringing until pedal-up releases it.
+    held: bool,
     note: u8,
     /// Raw MIDI velocity (0..127) — kept for diagnostics/UI.
     #[allow(dead_code)]
@@ -855,6 +866,7 @@ struct Dx7VoiceState {
 impl Dx7VoiceState {
     const EMPTY: Self = Self {
         active: false,
+        held: false,
         note: 0,
         vel: 0,
         age: 0,
@@ -1059,6 +1071,22 @@ fn op_fb(
 // Engine
 // ---------------------------------------------------------------------------
 
+/// Common block-processing shape of the engine's two FX (both are
+/// `process_block(&mut [StereoSample])`).
+trait BlockProcess {
+    fn process_block(&mut self, buf: &mut [StereoSample]);
+}
+impl BlockProcess for Chorus {
+    fn process_block(&mut self, buf: &mut [StereoSample]) {
+        Chorus::process_block(self, buf);
+    }
+}
+impl BlockProcess for Delay {
+    fn process_block(&mut self, buf: &mut [StereoSample]) {
+        Delay::process_block(self, buf);
+    }
+}
+
 /// Engine-side parameter addressing — patch parameters (algorithm, op
 /// levels, LFO…) apply to subsequently triggered notes (msfa caches patch
 /// values into the voice at `init`); FX/master/cap/bpm are live.
@@ -1124,6 +1152,26 @@ pub struct Dx7Engine {
     delay: Delay,
     chorus_on: bool,
     delay_on: bool,
+    /// FX wet gates: ramp 0→1 over ~15 ms after enabling so the effect
+    /// fades in instead of stepping the mix. 1.0 = fully applied.
+    chorus_gate: f32,
+    delay_gate: f32,
+    // MIDI expression state (Part 1: CC/aftertouch handling).
+    /// CC64 sustain pedal (value >= 64 = down).
+    sustain_pedal: bool,
+    /// CC1 mod wheel / CC2 breath / CC4 foot, 0..127 each; the applied
+    /// pitch-mod depth uses their max.
+    mod_wheel: u8,
+    breath: u8,
+    foot: u8,
+    /// Channel/poly aftertouch, 0..1 — a fourth mod source on the same
+    /// pitch-mod channel.
+    aftertouch: f32,
+    /// CC7 channel volume, 0..1 (init 1.0); multiplies patch volume.
+    cc_volume: f32,
+    /// Slewd output gain (patch.master_volume * cc_volume), approached
+    /// in render_chunk over ~30 ms.
+    master_gain: f32,
 }
 
 impl Dx7Engine {
@@ -1139,12 +1187,16 @@ impl Dx7Engine {
         chorus.set_rate(0.8);
         chorus.set_depth(3.0);
         chorus.set_mix(0.35);
+        chorus.set_param_slew(true);
         let mut delay = Delay::new(sample_rate);
         delay.set_delay_time(0.35);
         delay.set_feedback(0.35);
         delay.set_mix(0.25);
         delay.set_ping_pong(true);
+        delay.set_param_slew(true);
         let patch = Dx7Voice::init_patch();
+        // Boot gain = patch volume: no fade-in on power-up.
+        let boot_gain = patch.master_volume;
         let mut lfo = Lfo::new(sample_rate as f64);
         lfo.reset(patch.lfo_speed, patch.lfo_delay, patch.lfo_wave, patch.lfo_key_sync);
         Self {
@@ -1164,6 +1216,20 @@ impl Dx7Engine {
             delay,
             chorus_on: false,
             delay_on: false,
+            chorus_gate: 0.0,
+            delay_gate: 0.0,
+            sustain_pedal: false,
+            // NOTE: the mod sources default to 0 (not 127) — the applied
+            // depth is pmd + (max - pmd) * mod_eff, so 0 reproduces the
+            // patch's own pmd, i.e. today's sound for users with no
+            // controller attached. A default of 127 would force every
+            // patch to full vibrato depth.
+            mod_wheel: 0,
+            breath: 0,
+            foot: 0,
+            aftertouch: 0.0,
+            cc_volume: 1.0,
+            master_gain: boot_gain,
         }
     }
 
@@ -1177,8 +1243,85 @@ impl Dx7Engine {
             }
             SynthEventKind::NoteOn | SynthEventKind::NoteOff => self.note_off(ev.note),
             SynthEventKind::PitchBend(v) => self.set_bend(v),
+            SynthEventKind::ControlChange { cc, value } => self.control_change(cc, value),
+            SynthEventKind::Aftertouch(v) => self.aftertouch = v.clamp(0.0, 1.0),
             _ => {}
         }
+    }
+
+    /// MIDI continuous controllers. Anything not listed is ignored.
+    fn control_change(&mut self, cc: u8, value: u8) {
+        let value = value.min(127);
+        match cc {
+            // Sustain pedal: note_off while down marks the voice `held`
+            // instead of releasing; lifting the pedal releases all held
+            // voices exactly like a normal key-up.
+            64 => {
+                let down = value >= 64;
+                if self.sustain_pedal && !down {
+                    for v in self.voices[..self.cap].iter_mut() {
+                        if v.active && v.held {
+                            Self::keyoff(v);
+                        }
+                    }
+                }
+                self.sustain_pedal = down;
+            }
+            // Expression mod sources feeding the pitch-mod channel.
+            1 => self.mod_wheel = value,
+            2 => self.breath = value,
+            4 => self.foot = value,
+            // Channel volume: folded into the slewed master gain.
+            7 => {
+                self.cc_volume = value as f32 / 127.0;
+                self.snap_master_gain_if_idle();
+            }
+            // All sound off: kill outright, no release phase.
+            120 => {
+                for v in self.voices.iter_mut() {
+                    v.active = false;
+                    v.held = false;
+                }
+            }
+            // All notes off: key-up every voice — honoring the pedal.
+            123 => {
+                for v in self.voices.iter_mut() {
+                    if v.active {
+                        if self.sustain_pedal {
+                            v.held = true;
+                        } else {
+                            Self::keyoff(v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Key-up a voice: all op envs + pitch env advance to release.
+    fn keyoff(v: &mut Dx7VoiceState) {
+        for op in v.ops.iter_mut() {
+            op.env.keydown(false);
+        }
+        v.pitchenv.keydown(false);
+        v.held = false;
+    }
+
+    /// A gain step on silence can't zipper: when no voice is live the
+    /// master gain snaps to the new target immediately; while voices
+    /// are sounding render_chunk slews it (~30 ms) instead.
+    fn snap_master_gain_if_idle(&mut self) {
+        if !self.voices[..self.cap].iter().any(|v| v.active) {
+            self.master_gain = self.patch.master_volume * self.cc_volume;
+        }
+    }
+
+    /// Normalized expression depth 0..1 for the LFO pitch-mod channel:
+    /// max(mod wheel, breath, foot, aftertouch).
+    fn mod_eff(&self) -> f32 {
+        let cc = self.mod_wheel.max(self.breath).max(self.foot) as f32 / 127.0;
+        cc.max(self.aftertouch)
     }
 
     fn note_on(&mut self, note: u8, vel_midi: i32) {
@@ -1215,6 +1358,8 @@ impl Dx7Engine {
         }
         let v = &mut self.voices[idx];
         v.active = true;
+        // Stealing a held-but-not-released voice frees it outright.
+        v.held = false;
         v.note = note;
         v.vel = vel_midi;
         v.age = self.age;
@@ -1230,11 +1375,13 @@ impl Dx7Engine {
 
     fn note_off(&mut self, note: u8) {
         for v in self.voices.iter_mut() {
-            if v.active && v.note == note {
-                for op in v.ops.iter_mut() {
-                    op.env.keydown(false);
+            if v.active && v.note == note && !v.held {
+                if self.sustain_pedal {
+                    // Pedal down: keep ringing, release on pedal-up.
+                    v.held = true;
+                } else {
+                    Self::keyoff(v);
                 }
-                v.pitchenv.keydown(false);
             }
         }
     }
@@ -1265,7 +1412,14 @@ impl Dx7Engine {
         let lut = self.lut;
         let sr = self.sr;
         let bend_q24 = self.bend * BEND_Q24;
-        let master_volume = self.patch.master_volume;
+        // Live master gain: patch.master_volume × CC7, slewed toward the
+        // target once per chunk (full-range in ~MASTER_GAIN_SLEW_SECS).
+        let master_target = self.patch.master_volume * self.cc_volume;
+        let mstep = CHUNK as f32 / (MASTER_GAIN_SLEW_SECS * sr);
+        self.master_gain += (master_target - self.master_gain).clamp(-mstep, mstep);
+        let master_volume = self.master_gain;
+        // Expression depth for the LFO pitch-mod channel (CC1/2/4/AT).
+        let mod_eff = self.mod_eff();
 
         let mut mix = [StereoSample::ZERO; CHUNK];
         for v in self.voices[..self.cap].iter_mut() {
@@ -1276,7 +1430,20 @@ impl Dx7Engine {
             // Pitch mod: pmod_1 = (pmd * senslfo) >> 39; with no
             // controller pitch_mod the abs-then-sign dance collapses to
             // the signed product (pmd >= 0).
-            let pmd = v.pitchmoddepth as f32 * lfo_delay; // Q32-ish
+            //
+            // Mod wheel / breath / foot / aftertouch scale the LFO
+            // pitch-mod depth: pmd_eff = pmd + (99 - pmd) * mod_eff
+            // (in msfa-scaled units, toward PITCHMODDEPTH_MAX).
+            // DELIBERATE DEVIATION from the real DX7/dexed: there the
+            // controller feeds the separate pmod_2 term and wheel-at-0
+            // means ZERO extra modulation (pitch_mod = max(pmod_1,
+            // pmod_2)); here the wheel ADDS depth on top of the patch's
+            // pmd — wheel at 0 keeps the patch's pmd (today's sound),
+            // wheel at max forces full depth. mod_eff == 0 reproduces
+            // the original pmd bit-for-bit.
+            let pmd_s = v.pitchmoddepth as f32
+                + (PITCHMODDEPTH_MAX - v.pitchmoddepth as f32) * mod_eff;
+            let pmd = pmd_s * lfo_delay; // Q32-ish
             let senslfo = v.pitchmodsens as f32 * (lfo_val - (1 << 23)) as f32;
             let pmod = pmd * senslfo * (1.0 / 549755813888.0); // >> 39
             let pitch_mod = v.pitchenv.getsample() as f32 + pmod + bend_q24;
@@ -1376,17 +1543,45 @@ impl Dx7Engine {
             }
         }
 
+        // FX wet gates: ramp 0→1 over ~FX_GATE_SLEW_SECS after enable so
+        // toggling mid-audio crossfades instead of stepping the mix.
+        // Disable cuts outright (tail cut is acceptable).
         if self.chorus_on {
-            self.chorus.process_block(&mut mix);
+            let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
+            self.chorus_gate = (self.chorus_gate + gstep).min(1.0);
+            Self::apply_fx_gated(&mut self.chorus, &mut mix, self.chorus_gate);
         }
         if self.delay_on {
-            self.delay.process_block(&mut mix);
+            let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
+            self.delay_gate = (self.delay_gate + gstep).min(1.0);
+            Self::apply_fx_gated(&mut self.delay, &mut mix, self.delay_gate);
         }
         for s in mix.iter_mut() {
             s.left = soft_clip(s.left);
             s.right = soft_clip(s.right);
         }
         self.buf = mix;
+    }
+
+    /// Run a block effect, crossfading dry→effect by `gate` (0..1) so
+    /// enabling it mid-audio ramps instead of stepping the mix. The
+    /// effect still processes while the gate opens (its internal state
+    /// — chorus LFO, delay lines — tracks the signal through the fade).
+    fn apply_fx_gated<F: BlockProcess>(
+        fx: &mut F,
+        mix: &mut [StereoSample; CHUNK],
+        gate: f32,
+    ) {
+        if gate >= 1.0 {
+            fx.process_block(mix);
+            return;
+        }
+        let mut wet = *mix;
+        fx.process_block(&mut wet);
+        for k in 0..CHUNK {
+            mix[k].left += (wet[k].left - mix[k].left) * gate;
+            mix[k].right += (wet[k].right - mix[k].right) * gate;
+        }
     }
 
     /// Load a full DX7 voice as the live patch. Resets the global LFO
@@ -1401,6 +1596,7 @@ impl Dx7Engine {
             voice.lfo_wave,
             voice.lfo_key_sync,
         );
+        self.snap_master_gain_if_idle();
     }
 
     pub fn set_param(&mut self, param: Dx7Param, v: f32) {
@@ -1468,27 +1664,34 @@ impl Dx7Engine {
                 let on = v >= 0.5;
                 if on && !self.chorus_on {
                     self.chorus.reset();
+                    self.chorus_gate = 0.0; // fade in over ~15 ms
                 }
                 self.chorus_on = on;
             }
-            Dx7Param::ChorusRate => self.chorus.set_rate(v.clamp(0.1, 5.0)),
-            Dx7Param::ChorusDepth => self.chorus.set_depth(v.clamp(0.0, 10.0)),
-            Dx7Param::ChorusMix => self.chorus.set_mix(v.clamp(0.0, 1.0)),
+            Dx7Param::ChorusRate => self.chorus.set_rate_slewed(v.clamp(0.1, 5.0)),
+            Dx7Param::ChorusDepth => self.chorus.set_depth_slewed(v.clamp(0.0, 10.0)),
+            Dx7Param::ChorusMix => self.chorus.set_mix_slewed(v.clamp(0.0, 1.0)),
             Dx7Param::DelayOn => {
                 let on = v >= 0.5;
                 if on && !self.delay_on {
                     self.delay.reset();
+                    self.delay_gate = 0.0; // fade in over ~15 ms
                 }
                 self.delay_on = on;
             }
-            Dx7Param::DelayTime => self.delay.set_delay_time(v.clamp(0.02, 1.5)),
-            Dx7Param::DelayFeedback => self.delay.set_feedback(v.clamp(0.0, 0.85)),
-            Dx7Param::DelayMix => self.delay.set_mix(v.clamp(0.0, 1.0)),
+            Dx7Param::DelayTime => self.delay.set_delay_time_slewed(v.clamp(0.02, 1.5)),
+            Dx7Param::DelayFeedback => self.delay.set_feedback_slewed(v.clamp(0.0, 0.85)),
+            Dx7Param::DelayMix => self.delay.set_mix_slewed(v.clamp(0.0, 1.0)),
         }
+        // Volume changes while silent snap; while sounding they slew in
+        // render_chunk. (Runs for every arm — cheap and only mutates
+        // when idle.)
+        self.snap_master_gain_if_idle();
     }
 
     pub fn set_master_volume(&mut self, v: f32) {
         self.patch.master_volume = v.clamp(0.0, 1.0);
+        self.snap_master_gain_if_idle();
     }
     pub fn set_bpm(&mut self, bpm: f32) {
         self.bpm = bpm.clamp(20.0, 300.0);
@@ -1518,10 +1721,7 @@ impl Dx7Engine {
             .map(|(i, _)| i)?;
         let v = &mut self.voices[idx];
         let note = v.note;
-        for op in v.ops.iter_mut() {
-            op.env.keydown(false);
-        }
-        v.pitchenv.keydown(false);
+        Self::keyoff(v);
         Some(note)
     }
 }
@@ -1828,5 +2028,243 @@ mod tests {
         let inc1 = e.voices[0].ops[5].inc;
         let ratio = inc1 as f64 / inc0 as f64;
         assert!((ratio - 2f64.powf(2.0 / 12.0)).abs() < 0.01, "ratio={ratio}");
+    }
+
+    // ------------------------------------------------------------------
+    // MIDI expression (CC / aftertouch)
+    // ------------------------------------------------------------------
+
+    /// Sustaining patch: env parks at L3 until key-up, then decays.
+    fn sustaining_patch() -> Dx7Voice {
+        let mut v = loud_patch(31);
+        for o in v.ops.iter_mut() {
+            o.levels = [99, 99, 80, 0];
+            o.rates = [99, 99, 99, 60];
+        }
+        v
+    }
+
+    #[test]
+    fn sustain_pedal_holds_and_releases() {
+        let mut e = Dx7Engine::new(2, 44100);
+        e.apply_voice(&sustaining_patch());
+        e.receive_event(SynthEvent::note_on_midi(60, 110));
+        render_n(&mut e, 22050);
+        e.receive_event(SynthEvent::control_change(64, 127)); // pedal down
+        e.receive_event(SynthEvent::note_off(60));
+        assert!(e.voices[0].held, "voice not marked held");
+        // Still sounding well past a normal release window.
+        let held_peak = render_n(&mut e, 44100);
+        assert!(held_peak > 0.005, "held voice went silent: {held_peak}");
+        assert_eq!(e.active_voice_count(), 1);
+        e.receive_event(SynthEvent::control_change(64, 0)); // pedal up
+        assert!(!e.voices[0].held, "voice still held after pedal-up");
+        render_n(&mut e, 44100 * 2);
+        assert_eq!(e.active_voice_count(), 0, "held voice never released");
+    }
+
+    #[test]
+    fn sustain_pedal_steal_and_toggles_no_zombies() {
+        let mut e = Dx7Engine::new(1, 44100); // cap 1 → every new note steals
+        e.apply_voice(&sustaining_patch());
+        e.receive_event(SynthEvent::control_change(64, 127));
+        e.receive_event(SynthEvent::note_on_midi(60, 110));
+        render_n(&mut e, 4410);
+        e.receive_event(SynthEvent::note_off(60));
+        assert!(e.voices[0].held);
+        // Stealing the held-but-not-released voice frees it outright:
+        // the slot is reused immediately for the new note.
+        e.receive_event(SynthEvent::note_on_midi(64, 110));
+        assert_eq!(e.voices[0].note, 64);
+        assert!(e.voices[0].active && !e.voices[0].held);
+        // Pedal toggles with held/retriggered notes must not leave
+        // zombie voices or stuck held flags.
+        e.receive_event(SynthEvent::note_off(64));
+        assert!(e.voices[0].held);
+        e.receive_event(SynthEvent::control_change(64, 0)); // up: release
+        e.receive_event(SynthEvent::control_change(64, 127)); // down again
+        e.receive_event(SynthEvent::note_on_midi(67, 110));
+        e.receive_event(SynthEvent::note_off(67));
+        e.receive_event(SynthEvent::control_change(64, 0));
+        render_n(&mut e, 44100 * 2);
+        assert_eq!(e.active_voice_count(), 0, "zombie voice survived");
+        assert!(e.voices.iter().all(|v| !v.held), "stuck held flag");
+    }
+
+    #[test]
+    fn cc123_all_notes_off_releases_and_honors_pedal() {
+        // Without the pedal, CC123 behaves like note_off on every voice.
+        let mut e = Dx7Engine::new(4, 44100);
+        e.apply_voice(&sustaining_patch());
+        for n in [60u8, 64, 67] {
+            e.receive_event(SynthEvent::note_on_midi(n, 110));
+        }
+        render_n(&mut e, 4410);
+        e.receive_event(SynthEvent::control_change(123, 0));
+        render_n(&mut e, 44100 * 2);
+        assert_eq!(e.active_voice_count(), 0, "cc123 voices never freed");
+
+        // With the pedal down, CC123 marks voices held instead.
+        let mut e = Dx7Engine::new(4, 44100);
+        e.apply_voice(&sustaining_patch());
+        e.receive_event(SynthEvent::control_change(64, 127));
+        e.receive_event(SynthEvent::note_on_midi(60, 110));
+        render_n(&mut e, 4410);
+        e.receive_event(SynthEvent::control_change(123, 0));
+        assert!(e.voices[0].held, "cc123 ignored sustain pedal");
+        let held_peak = render_n(&mut e, 22050);
+        assert!(held_peak > 0.005, "cc123+pedal voice went silent");
+        e.receive_event(SynthEvent::control_change(64, 0));
+        render_n(&mut e, 44100 * 2);
+        assert_eq!(e.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn cc120_all_sound_off_kills_immediately() {
+        let mut e = Dx7Engine::new(4, 44100);
+        e.apply_voice(&sustaining_patch());
+        e.receive_event(SynthEvent::control_change(64, 127)); // pedal held
+        for n in [60u8, 64] {
+            e.receive_event(SynthEvent::note_on_midi(n, 110));
+        }
+        e.receive_event(SynthEvent::note_off(60)); // held by pedal
+        render_n(&mut e, 4410);
+        e.receive_event(SynthEvent::control_change(120, 0));
+        assert_eq!(e.active_voice_count(), 0, "cc120 left voices active");
+        assert!(e.voices.iter().all(|v| !v.held));
+        // The currently-buffered chunk (≤64 samples) may still carry
+        // pre-kill audio; the NEXT chunk must be pure silence.
+        render_n(&mut e, 64);
+        assert_eq!(render_n(&mut e, 64), 0.0, "cc120 kept sounding");
+    }
+
+    #[test]
+    fn mod_wheel_and_aftertouch_add_pitch_mod() {
+        // lfo_pmd = 0 patch: with no controller the LFO pitch mod is
+        // silent; wheel/aftertouch raise it toward full depth.
+        let mk = || {
+            let mut v = loud_patch(31);
+            v.lfo_pmd = 0;
+            v.lfo_amd = 0;
+            v.lfo_speed = 60;
+            v.lfo_delay = 0;
+            v.pitch_mod_sens = 7;
+            v
+        };
+        let render = |e: &mut Dx7Engine, n: usize| -> Vec<f32> {
+            (0..n).map(|_| e.next_sample_stereo().left).collect()
+        };
+        // Baseline: no CC at all; explicit wheel=0 must be IDENTICAL
+        // (mod_eff == 0 → the patch's pmd path runs bit-for-bit).
+        let mut a = Dx7Engine::new(1, 44100);
+        a.apply_voice(&mk());
+        a.receive_event(SynthEvent::note_on_midi(60, 127));
+        let mut b = Dx7Engine::new(1, 44100);
+        b.apply_voice(&mk());
+        b.receive_event(SynthEvent::control_change(1, 0));
+        b.receive_event(SynthEvent::note_on_midi(60, 127));
+        let sa = render(&mut a, 22050);
+        let sb = render(&mut b, 22050);
+        assert_eq!(sa, sb, "wheel=0 changed the sound");
+
+        // Wheel at max: same engine now gets full LFO depth → streams
+        // diverge once the LFO runs (skip the first few chunks).
+        let mut c = Dx7Engine::new(1, 44100);
+        c.apply_voice(&mk());
+        c.receive_event(SynthEvent::control_change(1, 127));
+        c.receive_event(SynthEvent::note_on_midi(60, 127));
+        let sc = render(&mut c, 22050);
+        let diff: f32 = sa
+            .iter()
+            .zip(sc.iter())
+            .skip(1024)
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+        assert!(diff > 1.0, "mod wheel inaudible: Σ|Δ|={diff}");
+
+        // Aftertouch feeds the same channel.
+        let mut d = Dx7Engine::new(1, 44100);
+        d.apply_voice(&mk());
+        d.receive_event(SynthEvent::aftertouch(1.0));
+        d.receive_event(SynthEvent::note_on_midi(60, 127));
+        let sd = render(&mut d, 22050);
+        let diff_at: f32 = sa
+            .iter()
+            .zip(sd.iter())
+            .skip(1024)
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+        assert!(diff_at > 1.0, "aftertouch inaudible: Σ|Δ|={diff_at}");
+    }
+
+    #[test]
+    fn master_volume_ramps_without_clicks() {
+        let mut e = Dx7Engine::new(1, 44100);
+        e.apply_voice(&loud_patch(31));
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        render_n(&mut e, 22050); // settle: env at sustain, gain at target
+        // Step master volume to 0 mid-note, then back to 1 — both must
+        // ramp (no single-sample jump above ~0.1 at the boundary).
+        for target in [0.0f32, 1.0] {
+            e.set_param(Dx7Param::MasterVolume, target);
+            let mut prev = e.next_sample_stereo();
+            let mut max_jump = 0.0f32;
+            for _ in 0..4410 {
+                let s = e.next_sample_stereo();
+                max_jump = max_jump
+                    .max((s.left - prev.left).abs())
+                    .max((s.right - prev.right).abs());
+                prev = s;
+            }
+            assert!(
+                max_jump < 0.1,
+                "volume step to {target} clicked: Δ={max_jump}"
+            );
+        }
+    }
+
+    #[test]
+    fn cc7_scales_master_volume() {
+        let mut e = Dx7Engine::new(1, 44100);
+        e.apply_voice(&loud_patch(31));
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let full = render_n(&mut e, 22050);
+        assert!(full > 0.05);
+        e.receive_event(SynthEvent::control_change(7, 0));
+        render_n(&mut e, 4410); // let the ~30 ms ramp converge
+        let muted = render_n(&mut e, 22050);
+        assert!(muted < full * 0.05, "cc7=0 not muted: {muted} vs {full}");
+        e.receive_event(SynthEvent::control_change(7, 64));
+        render_n(&mut e, 4410); // settle the ramp again
+        let half = render_n(&mut e, 22050);
+        assert!(
+            half > full * 0.3 && half < full * 0.7,
+            "cc7=64 off scale: {half} vs {full}"
+        );
+    }
+
+    #[test]
+    fn fx_toggles_fade_in_without_step() {
+        let mut e = Dx7Engine::new(2, 44100);
+        e.apply_voice(&sustaining_patch());
+        e.receive_event(SynthEvent::note_on_midi(60, 110));
+        render_n(&mut e, 22050);
+        // Enabling chorus mid-note must not step the output harder than
+        // the sounding signal's own sample-to-sample slew.
+        e.set_param(Dx7Param::ChorusOn, 1.0);
+        e.set_param(Dx7Param::DelayOn, 1.0);
+        let mut prev = e.next_sample_stereo();
+        let mut max_jump = 0.0f32;
+        for _ in 0..4410 {
+            let s = e.next_sample_stereo();
+            max_jump = max_jump
+                .max((s.left - prev.left).abs())
+                .max((s.right - prev.right).abs());
+            prev = s;
+        }
+        assert!(max_jump < 0.15, "fx enable stepped: Δ={max_jump}");
+        // Gates converge to 1 (fully wet path) within ~15 ms.
+        assert_eq!(e.chorus_gate, 1.0);
+        assert_eq!(e.delay_gate, 1.0);
     }
 }

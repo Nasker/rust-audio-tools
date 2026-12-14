@@ -45,6 +45,18 @@ pub trait StereoEffect: Send {
 const DL_SCALE: f32 = 4096.0;
 const DL_UNSCALE: f32 = 1.0 / DL_SCALE;
 
+/// Anti-zipper slewing (opt-in via `set_param_slew` + the `*_slewed`
+/// setters on `Delay`/`Chorus`):
+///
+/// * Delay read offset: max drift of ±1 sample per output sample — a
+///   50 ms delay-time change glides for ~50 ms (tape-deck style), and
+///   fractional offsets are read with interpolation so the moving tap
+///   never clicks.
+/// * Coefficient params (feedback/mix/chorus rate/depth/mix): full
+///   0..1-range travel in ~`FX_PARAM_SLEW_SECS` seconds.
+const DELAY_TIME_SLEW: f32 = 1.0;
+const FX_PARAM_SLEW_SECS: f32 = 0.030;
+
 struct DelayLine {
     buffer: Vec<i16>,
     mask: usize,
@@ -109,6 +121,18 @@ pub struct Delay {
     time_mod: f32,
     feedback_mod: f32,
     mix_mod: f32,
+    // Anti-zipper state (see DELAY_TIME_SLEW/FX_PARAM_SLEW_SECS). With
+    // `param_slew` off these are unused and the process paths take the
+    // original instant-apply branch — bit-identical to before. With it
+    // on, `*_slewed` setters move only the targets and the applied
+    // values creep toward them per sample.
+    param_slew: bool,
+    delay_samples_eff: f32,
+    feedback_eff: f32,
+    mix_eff: f32,
+    /// Per-sample coefficient slew step: fraction of full range per
+    /// sample for a ~FX_PARAM_SLEW_SECS-second ramp.
+    slew_step: f32,
 }
 
 impl Delay {
@@ -127,7 +151,27 @@ impl Delay {
             time_mod: 0.0,
             feedback_mod: 0.0,
             mix_mod: 0.0,
+            param_slew: false,
+            delay_samples_eff: (0.3 * sample_rate as f32).max(1.0),
+            feedback_eff: 0.4,
+            mix_eff: 0.3,
+            slew_step: 1.0 / (FX_PARAM_SLEW_SECS * sample_rate as f32),
         }
+    }
+
+    /// Opt in/out of anti-zipper parameter slewing. When enabled the
+    /// `set_*_slewed` variants move the applied values smoothly toward
+    /// the new target and the delay tap is read with interpolation;
+    /// the plain setters still snap. When disabled (default) behavior
+    /// is identical to the original instant-apply effect and the
+    /// `*_slewed` setters degrade to the plain ones.
+    pub fn set_param_slew(&mut self, enabled: bool) {
+        self.param_slew = enabled;
+        // Snap the applied values so enabling mid-stream never jumps.
+        self.delay_samples_eff =
+            (self.delay_time * self.sample_rate as f32).max(1.0);
+        self.feedback_eff = self.feedback;
+        self.mix_eff = self.mix;
     }
 
     /// Set modulation offsets applied on top of the base parameters.
@@ -140,14 +184,51 @@ impl Delay {
 
     pub fn set_delay_time(&mut self, time: f32) {
         self.delay_time = time.clamp(0.001, 2.0);
+        // Keep the applied value in sync for a later set_param_slew(true).
+        self.delay_samples_eff =
+            (self.delay_time * self.sample_rate as f32).max(1.0);
+    }
+
+    /// Anti-zipper variant of `set_delay_time`: with `param_slew` on, the
+    /// read offset glides toward the new target (≤ ±`DELAY_TIME_SLEW`
+    /// samples per output sample) instead of jumping. Without
+    /// `param_slew` this is identical to `set_delay_time`.
+    pub fn set_delay_time_slewed(&mut self, time: f32) {
+        if self.param_slew {
+            self.delay_time = time.clamp(0.001, 2.0);
+        } else {
+            self.set_delay_time(time);
+        }
     }
 
     pub fn set_feedback(&mut self, feedback: f32) {
         self.feedback = feedback.clamp(0.0, 0.95);
+        self.feedback_eff = self.feedback;
+    }
+
+    /// Anti-zipper variant of `set_feedback`: with `param_slew` on, the
+    /// applied coefficient slews toward the target over ~30 ms.
+    /// Without `param_slew` this is identical to `set_feedback`.
+    pub fn set_feedback_slewed(&mut self, feedback: f32) {
+        if self.param_slew {
+            self.feedback = feedback.clamp(0.0, 0.95);
+        } else {
+            self.set_feedback(feedback);
+        }
     }
 
     pub fn set_mix(&mut self, mix: f32) {
         self.mix = mix.clamp(0.0, 1.0);
+        self.mix_eff = self.mix;
+    }
+
+    /// Anti-zipper variant of `set_mix` (see `set_feedback_slewed`).
+    pub fn set_mix_slewed(&mut self, mix: f32) {
+        if self.param_slew {
+            self.mix = mix.clamp(0.0, 1.0);
+        } else {
+            self.set_mix(mix);
+        }
     }
 
     pub fn set_ping_pong(&mut self, enabled: bool) {
@@ -193,18 +274,51 @@ impl Delay {
         self.ping_pong
     }
 
+    /// Per-sample resolved parameters: (read offset in samples,
+    /// feedback, mix). Without `param_slew` this is the original
+    /// expression (`delay_samples` may be fractional — callers truncate).
+    /// With it, the base params creep toward their targets and the
+    /// matrix mods are added post-slew so they stay instantaneous.
+    #[inline(always)]
+    fn applied(&mut self) -> (f32, f32, f32) {
+        if !self.param_slew {
+            let eff_time = (self.delay_time + self.time_mod).clamp(0.001, 2.0);
+            return (
+                (eff_time * self.sample_rate as f32).max(1.0),
+                (self.feedback + self.feedback_mod).clamp(0.0, 0.95),
+                (self.mix + self.mix_mod).clamp(0.0, 1.0),
+            );
+        }
+        let target_ds =
+            (self.delay_time.clamp(0.001, 2.0) * self.sample_rate as f32).max(1.0);
+        self.delay_samples_eff +=
+            (target_ds - self.delay_samples_eff).clamp(-DELAY_TIME_SLEW, DELAY_TIME_SLEW);
+        let fstep = self.slew_step * 0.95; // feedback range is 0..0.95
+        self.feedback_eff +=
+            (self.feedback - self.feedback_eff).clamp(-fstep, fstep);
+        self.mix_eff += (self.mix - self.mix_eff).clamp(-self.slew_step, self.slew_step);
+        let ds = (self.delay_samples_eff + self.time_mod * self.sample_rate as f32)
+            .clamp(1.0, 2.0 * self.sample_rate as f32);
+        let fb = (self.feedback_eff + self.feedback_mod).clamp(0.0, 0.95);
+        let mx = (self.mix_eff + self.mix_mod).clamp(0.0, 1.0);
+        (ds, fb, mx)
+    }
+
     /// Process stereo with ping-pong
     #[link_section = ".iram1.text"]
     pub fn process_stereo(&mut self, input: StereoSample) -> StereoSample {
-        let eff_time = (self.delay_time + self.time_mod).clamp(0.001, 2.0);
-        let eff_feedback = (self.feedback + self.feedback_mod).clamp(0.0, 0.95);
-        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
-
-        let delay_samples = (eff_time * self.sample_rate as f32) as usize;
-        let delay_samples = delay_samples.max(1);
-
-        let delayed_l = self.delay_line_l.read(delay_samples);
-        let delayed_r = self.delay_line_r.read(delay_samples);
+        let (ds, eff_feedback, eff_mix) = self.applied();
+        let (delayed_l, delayed_r) = if self.param_slew {
+            (
+                self.delay_line_l.read_interpolated(ds),
+                self.delay_line_r.read_interpolated(ds),
+            )
+        } else {
+            (
+                self.delay_line_l.read(ds as usize),
+                self.delay_line_r.read(ds as usize),
+            )
+        };
 
         if self.ping_pong {
             // Ping-pong: L feeds into R, R feeds into L
@@ -231,8 +345,31 @@ impl Delay {
     /// hoisted; the per-sample math and its order are identical, making
     /// the output bit-identical. Two loops so the ping-pong branch
     /// leaves the inner loop.
+    ///
+    /// With `param_slew` on, a separate path creeps the applied params
+    /// per sample and reads the tap with interpolation — identical
+    /// write/mix order, so settled output matches the fast path.
     #[link_section = ".iram1.text"]
     pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        if self.param_slew {
+            for s in buf.iter_mut() {
+                let (ds, eff_feedback, eff_mix) = self.applied();
+                let delayed_l = self.delay_line_l.read_interpolated(ds);
+                let delayed_r = self.delay_line_r.read_interpolated(ds);
+                if self.ping_pong {
+                    self.delay_line_l.write(s.left + delayed_r * eff_feedback);
+                    self.delay_line_r.write(s.right + delayed_l * eff_feedback);
+                } else {
+                    self.delay_line_l.write(s.left + delayed_l * eff_feedback);
+                    self.delay_line_r.write(s.right + delayed_r * eff_feedback);
+                }
+                *s = StereoSample::new(
+                    s.left * (1.0 - eff_mix) + delayed_l * eff_mix,
+                    s.right * (1.0 - eff_mix) + delayed_r * eff_mix,
+                );
+            }
+            return;
+        }
         let eff_time = (self.delay_time + self.time_mod).clamp(0.001, 2.0);
         let eff_feedback = (self.feedback + self.feedback_mod).clamp(0.0, 0.95);
         let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
@@ -316,6 +453,9 @@ impl Effect for Delay {
         self.sample_rate = sample_rate;
         self.delay_line_l = DelayLine::new(2.0, sample_rate);
         self.delay_line_r = DelayLine::new(2.0, sample_rate);
+        self.delay_samples_eff =
+            (self.delay_time * sample_rate as f32).max(1.0);
+        self.slew_step = 1.0 / (FX_PARAM_SLEW_SECS * sample_rate as f32);
     }
 
     fn reset(&mut self) {
@@ -598,6 +738,14 @@ pub struct Chorus {
     rate_mod: f32,
     depth_mod: f32,
     mix_mod: f32,
+    // Anti-zipper state (see FX_PARAM_SLEW_SECS): with `param_slew` off
+    // these shadow the targets and behavior is unchanged; with it on,
+    // `set_*_slewed` moves only the target and the applied value creeps.
+    param_slew: bool,
+    rate_eff: f32,
+    depth_eff: f32,
+    mix_eff: f32,
+    slew_step: f32,
 }
 
 impl Chorus {
@@ -614,7 +762,22 @@ impl Chorus {
             rate_mod: 0.0,
             depth_mod: 0.0,
             mix_mod: 0.0,
+            param_slew: false,
+            rate_eff: 1.5,
+            depth_eff: 3.0,
+            mix_eff: 0.5,
+            slew_step: 1.0 / (FX_PARAM_SLEW_SECS * sample_rate as f32),
         }
+    }
+
+    /// Opt in/out of anti-zipper parameter slewing (same contract as
+    /// `Delay::set_param_slew`): when on, `set_*_slewed` creeps the
+    /// applied coefficients over ~30 ms; when off (default) they snap.
+    pub fn set_param_slew(&mut self, enabled: bool) {
+        self.param_slew = enabled;
+        self.rate_eff = self.rate;
+        self.depth_eff = self.depth;
+        self.mix_eff = self.mix;
     }
 
     /// Set modulation offsets: `rate` is exponential (±2 octaves at ±1.0),
@@ -627,14 +790,46 @@ impl Chorus {
 
     pub fn set_rate(&mut self, rate: f32) {
         self.rate = rate.clamp(0.1, 5.0);
+        self.rate_eff = self.rate;
+    }
+
+    /// Anti-zipper variant of `set_rate`: with `param_slew` on, the
+    /// applied LFO rate creeps toward the target over ~30 ms (full
+    /// 0.1..5 Hz range). Without it, identical to `set_rate`.
+    pub fn set_rate_slewed(&mut self, rate: f32) {
+        if self.param_slew {
+            self.rate = rate.clamp(0.1, 5.0);
+        } else {
+            self.set_rate(rate);
+        }
     }
 
     pub fn set_depth(&mut self, depth: f32) {
         self.depth = depth.clamp(0.0, 10.0);
+        self.depth_eff = self.depth;
+    }
+
+    /// Anti-zipper variant of `set_depth` (see `set_rate_slewed`).
+    pub fn set_depth_slewed(&mut self, depth: f32) {
+        if self.param_slew {
+            self.depth = depth.clamp(0.0, 10.0);
+        } else {
+            self.set_depth(depth);
+        }
     }
 
     pub fn set_mix(&mut self, mix: f32) {
         self.mix = mix.clamp(0.0, 1.0);
+        self.mix_eff = self.mix;
+    }
+
+    /// Anti-zipper variant of `set_mix` (see `set_rate_slewed`).
+    pub fn set_mix_slewed(&mut self, mix: f32) {
+        if self.param_slew {
+            self.mix = mix.clamp(0.0, 1.0);
+        } else {
+            self.set_mix(mix);
+        }
     }
 
     pub fn rate(&self) -> f32 {
@@ -645,6 +840,22 @@ impl Chorus {
     }
     pub fn mix(&self) -> f32 {
         self.mix
+    }
+
+    /// Per-sample resolved (rate, depth, mix): under `param_slew` the
+    /// applied values creep toward the targets; matrix mods are added
+    /// post-slew so they stay instantaneous. Identical to the raw
+    /// fields when slewing is off.
+    #[inline(always)]
+    fn applied(&mut self) -> (f32, f32, f32) {
+        if !self.param_slew {
+            return (self.rate, self.depth, self.mix);
+        }
+        let step = self.slew_step;
+        self.rate_eff += (self.rate - self.rate_eff).clamp(-4.9 * step, 4.9 * step);
+        self.depth_eff += (self.depth - self.depth_eff).clamp(-10.0 * step, 10.0 * step);
+        self.mix_eff += (self.mix - self.mix_eff).clamp(-step, step);
+        (self.rate_eff, self.depth_eff, self.mix_eff)
     }
 
     /// Process stereo chorus
@@ -663,10 +874,11 @@ impl Chorus {
         }
         let lfo_r = fast_sin01(pr);
 
+        let (rate, depth, mix) = self.applied();
         let eff_rate = if self.rate_mod == 0.0 {
-            self.rate
+            rate
         } else {
-            (self.rate * 4.0f32.powf(self.rate_mod)).clamp(0.05, 20.0)
+            (rate * 4.0f32.powf(self.rate_mod)).clamp(0.05, 20.0)
         };
         self.lfo_phase += eff_rate / self.sample_rate as f32;
         if self.lfo_phase >= 1.0 {
@@ -674,8 +886,8 @@ impl Chorus {
         }
 
         // Modulated delay times
-        let eff_depth = (self.depth + self.depth_mod * 5.0).clamp(0.0, 15.0);
-        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
+        let eff_depth = (depth + self.depth_mod * 5.0).clamp(0.0, 15.0);
+        let eff_mix = (mix + self.mix_mod).clamp(0.0, 1.0);
         let center_delay_ms = 7.0;
         let delay_ms_l = center_delay_ms + lfo_l * eff_depth * 0.5;
         let delay_ms_r = center_delay_ms + lfo_r * eff_depth * 0.5;
@@ -711,21 +923,53 @@ impl Chorus {
             let x = p - 0.5;
             4.0 * x * (1.0 - 2.0 * x.abs())
         }
+        let slew = self.param_slew;
+        let (rate, depth, mix) = self.applied();
         let eff_rate = if self.rate_mod == 0.0 {
-            self.rate
+            rate
         } else {
-            (self.rate * 4.0f32.powf(self.rate_mod)).clamp(0.05, 20.0)
+            (rate * 4.0f32.powf(self.rate_mod)).clamp(0.05, 20.0)
         };
-        let lfo_step = eff_rate / self.sample_rate as f32;
-        let eff_depth = (self.depth + self.depth_mod * 5.0).clamp(0.0, 15.0);
-        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
-        let dry = 1.0 - eff_mix;
+        let mut lfo_step = eff_rate / self.sample_rate as f32;
         let ms = 0.001 * self.sample_rate as f32;
         let center = 7.0 * ms;
-        let half = eff_depth * 0.5 * ms;
+        let slew_step = self.slew_step;
+        let rate_mod = self.rate_mod;
+        let depth_mod = self.depth_mod;
+        let mix_mod = self.mix_mod;
+        let mut dry = 0.0;
+        let mut eff_mix = 0.0;
+        let mut half = 0.0;
+        if !slew {
+            let eff_depth = (depth + depth_mod * 5.0).clamp(0.0, 15.0);
+            eff_mix = (mix + mix_mod).clamp(0.0, 1.0);
+            dry = 1.0 - eff_mix;
+            half = eff_depth * 0.5 * ms;
+        }
         let dl = &mut self.delay_line_l;
         let dr = &mut self.delay_line_r;
         for s in buf.iter_mut() {
+            if slew {
+                // Creep the applied params per sample (field-level so the
+                // delay-line borrows above stay live); settled values
+                // match the hoisted path.
+                self.rate_eff +=
+                    (self.rate - self.rate_eff).clamp(-4.9 * slew_step, 4.9 * slew_step);
+                self.depth_eff += (self.depth - self.depth_eff)
+                    .clamp(-10.0 * slew_step, 10.0 * slew_step);
+                self.mix_eff +=
+                    (self.mix - self.mix_eff).clamp(-slew_step, slew_step);
+                let er = if rate_mod == 0.0 {
+                    self.rate_eff
+                } else {
+                    (self.rate_eff * 4.0f32.powf(rate_mod)).clamp(0.05, 20.0)
+                };
+                lfo_step = er / self.sample_rate as f32;
+                let ed = (self.depth_eff + depth_mod * 5.0).clamp(0.0, 15.0);
+                eff_mix = (self.mix_eff + mix_mod).clamp(0.0, 1.0);
+                dry = 1.0 - eff_mix;
+                half = ed * 0.5 * ms;
+            }
             let lfo_l = fast_sin01(self.lfo_phase);
             let mut pr = self.lfo_phase + self.stereo_spread;
             if pr >= 1.0 {
@@ -789,6 +1033,7 @@ impl Effect for Chorus {
         self.sample_rate = sample_rate;
         self.delay_line_l = DelayLine::new(0.05, sample_rate);
         self.delay_line_r = DelayLine::new(0.05, sample_rate);
+        self.slew_step = 1.0 / (FX_PARAM_SLEW_SECS * sample_rate as f32);
     }
 
     fn reset(&mut self) {
