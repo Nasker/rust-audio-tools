@@ -149,7 +149,13 @@ fn handle_query_one(q: &str) {
         let _ = app().map(|a| (a.handle_cmd)(q));
         return;
     }
-    let Ok(v) = val.parse::<f32>() else { return };
+    // Non-numeric or absent `v`: not a shared key shape — hand it to the
+    // app's handler instead of dropping it (e.g. `k=fx&s=0&n=reverb`,
+    // `k=save` carry no float payload at all).
+    let Ok(v) = val.parse::<f32>() else {
+        let _ = app().map(|a| (a.handle_cmd)(q));
+        return;
+    };
     match key {
         "on" => control::push_event(SynthEvent::note_on_midi(v as u8, 108)),
         "off" => control::push_event(SynthEvent::note_off(v as u8)),
