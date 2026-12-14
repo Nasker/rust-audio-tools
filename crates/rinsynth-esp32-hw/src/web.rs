@@ -321,6 +321,37 @@ fn configure_wifi_sta(ssid: &str, pass: &str) {
     }
 }
 
+/// Retry the STA association forever: `configure_wifi_sta` issues a single
+/// `esp_wifi_connect`, and a missed association leaves the board AP-only
+/// until reboot — observed on roughly half of cold boots.
+fn start_sta_watchdog() {
+    let _ = std::thread::Builder::new()
+        .name("sta-wdg".into())
+        .stack_size(3072)
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            loop {
+                let want_sta = SAVED_SSID.lock().map(|s| !s.is_empty()).unwrap_or(false);
+                if want_sta {
+                    let has_ip = WIFI
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref()?.sta_netif().get_ip_info().ok())
+                        .map(|info| info.ip.to_string() != "0.0.0.0")
+                        .unwrap_or(false);
+                    if !has_ip {
+                        info!("web: STA has no IP — retrying association");
+                        unsafe {
+                            esp_wifi_disconnect();
+                            esp_wifi_connect();
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(20));
+            }
+        });
+}
+
 fn wifi_status_json() -> String {
     let ssid = SAVED_SSID.lock().map(|s| s.clone()).unwrap_or_default();
     let sta_ip = WIFI
@@ -569,7 +600,7 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
     };
     let pr = control::current_preset_index();
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{}}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{}}}",
         avg,
         worst,
         lates,
@@ -579,7 +610,9 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         esp_idf_sys::esp_timer_get_time() / 1_000_000,
         rst,
         rst_s,
-        if pr == usize::MAX { -1i64 } else { pr as i64 }
+        if pr == usize::MAX { -1i64 } else { pr as i64 },
+        control::render_blocks(),
+        control::loop_stage()
     );
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
@@ -878,8 +911,9 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
     // Restore saved STA credentials from NVS if present
     let (saved_ssid, saved_pass) = unsafe { nvs_load_wifi() };
     if !saved_ssid.is_empty() {
-        configure_wifi_sta(&saved_ssid, &saved_pass);
+        configure_wifi_sta(&saved_ssid, saved_pass.as_str());
     }
+    start_sta_watchdog();
 
     start_captive_dns();
 

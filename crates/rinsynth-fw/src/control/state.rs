@@ -37,6 +37,11 @@ static RENDER_CAP: AtomicU32 = AtomicU32::new(0);
 /// Set by the shared web stack once the HTTP/WS server is registered and
 /// ready to serve the UI; read by physical UIs for the WEB status glyph.
 static WEB_READY: AtomicBool = AtomicBool::new(false);
+/// Render-loop heartbeat diagnostics (no serial console on target):
+/// total blocks rendered + the loop section the task last entered —
+/// a frozen pair localizes a stall without a debugger.
+static RENDER_BLOCKS: AtomicU32 = AtomicU32::new(0);
+static LOOP_STAGE: AtomicU32 = AtomicU32::new(0);
 
 pub fn active_voices() -> usize {
     ACTIVE_VOICES.load(Ordering::Relaxed)
@@ -96,6 +101,22 @@ pub fn render_stats() -> (u32, u32, u32, u32) {
 }
 pub fn set_current_preset_index(idx: usize) {
     CURRENT_PRESET_IDX.store(idx, Ordering::Relaxed);
+}
+/// Blocks rendered so far — published every iteration; if it stops moving
+/// the audio task is parked somewhere.
+pub fn render_blocks() -> u32 {
+    RENDER_BLOCKS.load(Ordering::Relaxed)
+}
+pub fn set_render_blocks(n: u32) {
+    RENDER_BLOCKS.store(n, Ordering::Relaxed);
+}
+/// Marks the loop section the audio task is currently in (app-defined codes);
+/// combined with `render_blocks` this identifies the blocking call.
+pub fn loop_stage() -> u32 {
+    LOOP_STAGE.load(Ordering::Relaxed)
+}
+pub fn set_loop_stage(n: u32) {
+    LOOP_STAGE.store(n, Ordering::Relaxed);
 }
 pub fn web_ready() -> bool {
     WEB_READY.load(Ordering::Relaxed)

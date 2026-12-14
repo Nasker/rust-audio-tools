@@ -24,6 +24,10 @@ pub use sequencer::{Pattern, Sequencer, StepFires, Transport, PATTERN_COUNT, STE
 
 use models::{Bell, Clap, Cymbal, DrumVoice, Hat, Kick, Rim, Ride, Snare, Tom};
 
+/// Largest block `process_block` handles; the firmware renders 256-frame
+/// blocks, this leaves headroom for host experiments.
+const MAX_BLOCK: usize = 512;
+
 /// The classic lineup, in part order. BD SD LT MT HT CH OH CY RD CP RS CB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -257,21 +261,24 @@ struct PartSlot {
 }
 
 /// The whole machine: parts + mixer + send FX + sequencer.
+///
+/// Parts are inline, not a Vec: a heap array lands in PSRAM on the target
+/// and every per-sample voice access would cross the octal bus — the same
+/// rule the sibling engines follow (engine struct rides the audio stack).
 pub struct DrumEngine {
     sr: f32,
-    parts: Vec<PartSlot>,
+    parts: [PartSlot; PART_COUNT],
     pub seq: Sequencer,
     send_fx: fx::SendFx,
     /// Pre-clip master gain; 1.0 = unity, higher = driven.
     drive: f32,
-    /// Scratch for the mono send bus.
-    send_buf: Vec<StereoSample>,
 }
 
 impl DrumEngine {
     pub fn new(sample_rate: SampleRate) -> Self {
-        let parts = (0..PART_COUNT)
-            .map(|i| {
+        Self {
+            sr: sample_rate as f32,
+            parts: std::array::from_fn(|i| {
                 let part = Part::from_index(i).unwrap();
                 PartSlot {
                     voice: Voice::for_part(part, sample_rate),
@@ -279,15 +286,10 @@ impl DrumEngine {
                     engine: EngineKind::Model,
                     params: PartParams::default(),
                 }
-            })
-            .collect();
-        Self {
-            sr: sample_rate as f32,
-            parts,
+            }),
             seq: Sequencer::new(sample_rate),
             send_fx: fx::SendFx::new(sample_rate),
             drive: 1.0,
-            send_buf: Vec::new(),
         }
     }
 
@@ -391,11 +393,28 @@ impl DrumEngine {
 
     /// Render voices into a slice: `out` gets the dry mix, `send` the
     /// pre-FX send bus. Slices must be the same length.
+    ///
+    /// Part-major layout: inactive parts and the per-part pan gains are
+    /// resolved once per segment — `from_mono_panned`'s sin/cos per sample
+    /// per part is what made idle rendering cost milliseconds.
     fn render_segment(&mut self, out: &mut [StereoSample], send: &mut [StereoSample]) {
-        for (i, s) in out.iter_mut().enumerate() {
-            let mut dry = StereoSample::ZERO;
-            let mut wet = StereoSample::ZERO;
-            for slot in self.parts.iter_mut() {
+        for (s, w) in out.iter_mut().zip(send.iter_mut()) {
+            *s = StereoSample::ZERO;
+            *w = StereoSample::ZERO;
+        }
+        for slot in self.parts.iter_mut() {
+            let active = match slot.engine {
+                EngineKind::Model => slot.voice.active(),
+                EngineKind::Sample => slot.sample.active(),
+            };
+            if !active {
+                continue;
+            }
+            // Equal-power pan (pan 0..1 → 0..π/2), resolved once per segment.
+            let angle = slot.params.pan * std::f32::consts::FRAC_PI_2;
+            let (gl, gr) = (angle.cos() * slot.params.level, angle.sin() * slot.params.level);
+            let send_g = slot.params.send;
+            for (o, w) in out.iter_mut().zip(send.iter_mut()) {
                 let v = match slot.engine {
                     EngineKind::Model => slot.voice.next_sample(),
                     EngineKind::Sample => slot.sample.next_sample(),
@@ -403,54 +422,49 @@ impl DrumEngine {
                 if v == 0.0 {
                     continue;
                 }
-                let g = v * slot.params.level;
-                let panned = StereoSample::from_mono_panned(g, slot.params.pan * 2.0 - 1.0);
-                dry.left += panned.left;
-                dry.right += panned.right;
-                let w = StereoSample::from_mono_panned(
-                    g * slot.params.send,
-                    slot.params.pan * 2.0 - 1.0,
-                );
-                wet.left += w.left;
-                wet.right += w.right;
+                o.left += v * gl;
+                o.right += v * gr;
+                w.left += v * send_g * gl;
+                w.right += v * send_g * gr;
             }
-            send[i] = wet;
-            *s = dry;
         }
     }
 
     /// Render a block, firing sequencer steps at their exact sample offset.
     /// `out` is overwritten with dry mix + post-FX send return.
     pub fn process_block(&mut self, out: &mut [StereoSample]) {
-        let mut send = std::mem::take(&mut self.send_buf);
-        send.clear();
-        send.resize(out.len(), StereoSample::ZERO);
-
-        let mut done = 0usize;
-        while done < out.len() {
-            let remaining = out.len() - done;
-            let seg = self
-                .seq
-                .next_event_in(remaining)
-                .unwrap_or(remaining)
-                .min(remaining);
-            self.render_segment(&mut out[done..done + seg], &mut send[done..done + seg]);
-            done += seg;
-            if let Some(fires) = self.seq.advance(seg) {
-                for i in 0..fires.count {
-                    let (part, vel) = fires.hits[i];
-                    self.trigger(Part::from_index(part).unwrap(), vel);
+        // Send-bus scratch on the stack — a heap buffer would land in PSRAM
+        // and stall every sample write over the octal bus. `out` is chunked
+        // to the scratch size; effects are per-sample, so chunk boundaries
+        // don't change semantics.
+        let mut send_scratch = [StereoSample::ZERO; MAX_BLOCK];
+        for chunk in out.chunks_mut(MAX_BLOCK) {
+            let send = &mut send_scratch[..chunk.len()];
+            let mut done = 0usize;
+            while done < chunk.len() {
+                let remaining = chunk.len() - done;
+                let seg = self
+                    .seq
+                    .next_event_in(remaining)
+                    .unwrap_or(remaining)
+                    .min(remaining);
+                self.render_segment(&mut chunk[done..done + seg], &mut send[done..done + seg]);
+                done += seg;
+                if let Some(fires) = self.seq.advance(seg) {
+                    for i in 0..fires.count {
+                        let (part, vel) = fires.hits[i];
+                        self.trigger(Part::from_index(part).unwrap(), vel);
+                    }
                 }
             }
-        }
 
-        self.send_fx.process_block(&mut send[..out.len()]);
-        for (o, w) in out.iter_mut().zip(send.iter()) {
-            o.left += w.left;
-            o.right += w.right;
-            o.left = rinsynth_dsp::embedded::soft_clip(o.left * self.drive);
-            o.right = rinsynth_dsp::embedded::soft_clip(o.right * self.drive);
+            self.send_fx.process_block(send);
+            for (o, w) in chunk.iter_mut().zip(send.iter()) {
+                o.left += w.left;
+                o.right += w.right;
+                o.left = rinsynth_dsp::embedded::soft_clip(o.left * self.drive);
+                o.right = rinsynth_dsp::embedded::soft_clip(o.right * self.drive);
+            }
         }
-        self.send_buf = send;
     }
 }
