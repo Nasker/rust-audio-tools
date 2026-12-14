@@ -64,6 +64,21 @@ No allocations/locks in the per-sample hot path; retain inline voice storage,
 static dispatch and IRAM placement. The ESP32 consumer retains the model crate's
 opt-level=0 workaround for Xtensa serde-f32 code generation; DSP remains optimized.
 
+## FM engine performance notes (rinsynth-fm, measured on hardware 2026-12-14)
+
+- Render timing without a UART: the FM firmware publishes its monitor window
+  at `GET /stats` (`avg`/`worst`/`lates`/`voices`/`cap`, µs vs 5805 µs block).
+- Engine renders op-major in 64-sample chunks (`render_chunk`); u32 phase
+  accumulators (1 turn = 2^32, free wrap), f32 outputs/env/LUT. Sample-major
+  loops cost ~170 cyc/op/sample in OpState loads/stores — keep it chunked.
+- Never use i64/u64 math on the per-sample path (LX7 has no 64-bit multiply;
+  a Q31 oscillator was measured 15% slower — see RustInSynth/FIXEDPOINT_PLAN.md).
+- Measured: idle ~134 µs, ~390 µs per sustained 4-op voice, chorus+delay
+  ~800 µs; 8 sustained voices + chorus + delay ≈ 4.07 ms avg, 0 lates.
+- `tests/golden_chunked.rs` A/Bs against a frozen copy of the pre-chunk
+  engine (`tests/ref_engine/`); strict bounds apply to the first 4096 samples
+  because the reference's f32 phase drifts over long renders.
+
 ## Dependency and history policy
 
 Consumers currently use sibling path dependencies into this workspace. The

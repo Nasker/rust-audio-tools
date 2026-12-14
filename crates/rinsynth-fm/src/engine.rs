@@ -13,11 +13,15 @@ pub const OPS: usize = 4;
 const LUT_SIZE: usize = 2048;
 /// Phase-modulation depth in LUT turns per unit modulator output.
 const MOD_DEPTH: f32 = 1.0;
-/// Stage-machine granularity: envelopes advance per sample via `env_step`,
-/// but Attack→Decay→Sustain→Idle transitions are only checked every
-/// 64 samples (~1.45 ms — the same control-rate trick as the subtractive
-/// engine's CONTROL_DIV).
-const CONTROL_TICK: u8 = 64;
+/// Render granularity: audio is produced in 64-sample chunks
+/// (`render_chunk`) so each operator's hot fields live in registers across
+/// a tight inner loop instead of being reloaded per sample. Envelopes still
+/// advance per sample via `env_step`, but Attack→Decay→Sustain→Idle
+/// transitions are only checked once per chunk (~1.45 ms — the same
+/// control-rate trick as the subtractive engine's CONTROL_DIV). Events and
+/// params apply at chunk boundaries; the firmware drains events once per
+/// 256-frame block and 256 % 64 == 0, so no latency is added there.
+const CHUNK: usize = 64;
 
 /// Voice pool is an INLINE array — same rule as the subtractive engine:
 /// a `Vec` over 1 KB lands in octal PSRAM and every per-sample state
@@ -109,8 +113,11 @@ enum Stage {
 
 #[derive(Clone, Copy)]
 struct OpState {
-    phase: f32,
-    inc: f32,
+    /// Phase accumulator, 1 turn = 2^32 — wraps for free, so the inner
+    /// loops never branch on phase and `sine_u32` needs no float→int cast.
+    phase: u32,
+    /// Phase increment in the same units (converted at control rate).
+    inc: u32,
     out: f32,
     /// Feedback history: y[n-1], y[n-2] — DX7-style two-sample average.
     prev_out: f32,
@@ -118,7 +125,7 @@ struct OpState {
     stage: Stage,
     env: f32,
     /// Per-sample envelope increment — the stage machine only runs once
-    /// per CONTROL_TICK samples (stage transitions are inaudible at that
+    /// per CHUNK samples (stage transitions are inaudible at that
     /// granularity); the per-sample cost is one add + clamp.
     env_step: f32,
     a_inc: f32,
@@ -131,8 +138,8 @@ struct OpState {
 
 impl OpState {
     const EMPTY: Self = Self {
-        phase: 0.0,
-        inc: 0.0,
+        phase: 0,
+        inc: 0,
         out: 0.0,
         prev_out: 0.0,
         prev_out2: 0.0,
@@ -218,8 +225,10 @@ pub struct FmEngine {
     bpm: f32,
     sr: f32,
     age: u32,
-    tick: u8,
     lut: &'static [f32],
+    /// Chunk buffer: `buf_pos == CHUNK` forces a render on the next call.
+    buf: [StereoSample; CHUNK],
+    buf_pos: usize,
     // Global FX chain — applied after the voice mix, NOT part of presets.
     // Their Vec delay buffers land in PSRAM (only streamed per sample).
     chorus: Chorus,
@@ -255,8 +264,9 @@ impl FmEngine {
             bpm: 120.0,
             sr: sample_rate as f32,
             age: 0,
-            tick: 0,
             lut,
+            buf: [StereoSample::ZERO; CHUNK],
+            buf_pos: CHUNK,
             chorus,
             delay,
             chorus_on: false,
@@ -264,26 +274,37 @@ impl FmEngine {
         }
     }
 
-    #[inline]
+    /// Control-rate conversion: fractional turns → u32 phase units.
+    /// `as u32` saturates, so f*2^32 rounding up lands on u32::MAX — fine.
+    fn turns_to_u32(t: f32) -> u32 {
+        let f = t - t.floor();
+        (f * 4294967296.0) as u32
+    }
+
+    /// Per-sample phase-mod conversion: f32 turns → u32 at 2^-24-turn
+    /// resolution, wrapping mod 2^32. SAFETY: |x| ≤ 2 modulator outputs
+    /// (each ≤ 1.0) + feedback term ≤ FB_MAX_TURNS (0.75), so
+    /// |x·2^24| < 5e7 ≪ 2^31 and the inputs are finite — `to_int_unchecked`
+    /// never escapes i32 range.
+    #[inline(always)]
+    fn pm_to_u32(x: f32) -> u32 {
+        debug_assert!(x.is_finite() && x.abs() < 64.0);
+        let v = unsafe { (x * 16777216.0).to_int_unchecked::<i32>() };
+        (v as u32).wrapping_shl(8)
+    }
+
+    /// Sine lookup on u32 phase: 11-bit index + 16-bit lerp fraction,
+    /// integer-only so no float→int cast runs per sample.
+    #[inline(always)]
     #[link_section = ".iram1.text"]
-    fn sine(lut: &[f32], turns: f32) -> f32 {
-        // Bounded conditional wraps — fmodf/floorf are soft libm on Xtensa
-        // and cost ~100+ cycles each (same rule as rinsynth-dsp::sine_lut).
-        // turns can reach ~±3.7 with deep modulation + feedback.
-        let mut x = turns;
-        while x >= 1.0 {
-            x -= 1.0;
-        }
-        while x < 0.0 {
-            x += 1.0;
-        }
-        let pos = x * LUT_SIZE as f32;
-        let i = pos as usize; // x ∈ [0,1) => i ≤ LUT_SIZE-1
-        let frac = pos - i as f32;
-        // SAFETY: x is wrapped to [0,1) above, so i < LUT_SIZE and
-        // (i+1)&mask wraps the final entry to index 0.
-        let a = unsafe { *lut.get_unchecked(i) };
-        let b = unsafe { *lut.get_unchecked((i + 1) & (LUT_SIZE - 1)) };
+    fn sine_u32(lut: &[f32], p: u32) -> f32 {
+        const _: () = assert!(LUT_SIZE == 2048);
+        let idx = (p >> 21) as usize;
+        let frac = ((p >> 5) & 0xFFFF) as i32 as f32 * (1.0 / 65536.0);
+        // SAFETY: idx is the top 11 bits of p, so idx < LUT_SIZE and
+        // (idx+1)&mask wraps the final entry to index 0.
+        let a = unsafe { *lut.get_unchecked(idx) };
+        let b = unsafe { *lut.get_unchecked((idx + 1) & (LUT_SIZE - 1)) };
         a + (b - a) * frac
     }
 
@@ -302,7 +323,8 @@ impl FmEngine {
             op.sus = patch.op_sustain[i].clamp(0.0, 1.0);
             op.r_sec = env_secs(patch.op_release[i]);
             op.level = patch.op_level[i].clamp(0.0, 1.0);
-            op.inc = v.freq * mult * RATIOS[patch.op_ratio[i].min(15) as usize] / sr;
+            op.inc =
+                Self::turns_to_u32(v.freq * mult * RATIOS[patch.op_ratio[i].min(15) as usize] / sr);
             // Keep the step consistent if a patch lands mid-note.
             op.env_step = match op.stage {
                 Stage::Attack => op.a_inc,
@@ -396,13 +418,32 @@ impl FmEngine {
         let ratios = self.patch.op_ratio.map(|r| RATIOS[r.min(15) as usize]);
         for v in self.voices.iter_mut().filter(|v| v.active) {
             for (i, op) in v.ops.iter_mut().enumerate() {
-                op.inc = v.freq * mult * ratios[i] / self.sr;
+                op.inc = Self::turns_to_u32(v.freq * mult * ratios[i] / self.sr);
             }
         }
     }
 
-    #[link_section = ".iram1.text"]
+    /// Per-sample entry point — audio is produced one CHUNK at a time by
+    /// `render_chunk` and doled out here; callers and the firmware's
+    /// BlockRenderer stay unchanged.
+    #[inline]
     pub fn next_sample_stereo(&mut self) -> StereoSample {
+        if self.buf_pos == CHUNK {
+            self.render_chunk();
+            self.buf_pos = 0;
+        }
+        let s = self.buf[self.buf_pos];
+        self.buf_pos += 1;
+        s
+    }
+
+    /// Render CHUNK samples into `self.buf`. Op-major layout: each live
+    /// operator renders its whole chunk in a tight loop with phase/env in
+    /// locals — the ~150 cyc/sample the sample-major loop spent reloading
+    /// OpState fields and branching is the win. Per-sample math is
+    /// unchanged; envelope stage transitions run once per chunk.
+    #[link_section = ".iram1.text"]
+    fn render_chunk(&mut self) {
         // Hoist the algorithm's fields out of .rodata — ALGS lives in
         // flash, and a dcache miss under Wi-Fi bus contention costs
         // ~100-200 cycles per access × every op × every sample.
@@ -414,114 +455,236 @@ impl FmEngine {
         let fb_param = self.patch.feedback.clamp(0.0, 1.0);
         let fb = fb_param * fb_param * FB_MAX_TURNS;
         let do_fb = fb > 0.0;
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick % CONTROL_TICK == 0;
-        let mut mix = StereoSample::ZERO;
+        // Op 3 (the feedback op) never has PM sources in ALGS — the fb
+        // loop below relies on that to stay branch-free.
+        debug_assert_eq!(mods[OPS - 1], [NONE, NONE]);
+        let mut mix = [StereoSample::ZERO; CHUNK];
         for v in self.voices[..self.cap].iter_mut() {
             if !v.active {
                 continue;
             }
-            let mut active_any = false;
-            let mut out = [0.0f32; OPS];
-            for i in (0..OPS).rev() {
-                let op = &mut v.ops[i];
-                // Envelope stage transitions — once per CONTROL_TICK; the
-                // per-sample cost is only `env += env_step` + clamp below.
-                if tick {
-                    match op.stage {
-                        Stage::Attack if op.env >= 1.0 => {
-                            op.env = 1.0;
-                            op.stage = Stage::Decay;
-                            op.env_step = -op.d_dec;
-                        }
-                        Stage::Decay if op.env <= op.sus => {
-                            op.env = op.sus;
-                            // sus==0 ops are done — Idle frees them (zombie
-                            // voices otherwise sit at env=0 forever, still
-                            // burning polyphony and per-sample cost).
-                            op.stage = if op.sus > 0.0 {
-                                Stage::Sustain
-                            } else {
-                                Stage::Idle
-                            };
-                            op.env_step = 0.0;
-                        }
-                        Stage::Release if op.env <= 0.0 => {
-                            op.env = 0.0;
-                            op.stage = Stage::Idle;
-                            op.env_step = 0.0;
-                        }
-                        _ => {}
-                    }
-                }
+            // Per-op chunk buffers — modulators are rendered before the
+            // ops that read them (descending index). 1 KB stack, same rule
+            // as the inline voice pool.
+            let mut obuf = [[0.0f32; CHUNK]; OPS];
+            // Pass 1: samples 0..CHUNK-1 with the stages as they were when
+            // the chunk began. The original loop evaluated stage
+            // transitions on every 64th sample (index ≡ CHUNK-1), so the
+            // stage machine runs between the two passes — same sample
+            // indices as before, zero drift vs the golden engine.
+            let mut live = [false; OPS];
+            let mut live_any = false;
+            for (i, op) in v.ops.iter_mut().enumerate() {
                 // Idle ops contribute nothing; level==0 ops produce out=0
                 // (nothing as carrier OR modulator input); env<-66dB means
                 // inaudible — all three skip the LUT read + math entirely.
-                if matches!(op.stage, Stage::Idle)
+                live[i] = !(matches!(op.stage, Stage::Idle)
                     || op.level <= 0.0
-                    || (op.env < 0.0005 && !matches!(op.stage, Stage::Attack))
-                {
-                    continue;
-                }
-                op.env = (op.env + op.env_step).clamp(0.0, 1.0);
-                active_any = true;
-                let [m0, m1] = mods[i];
-                let mut pm = 0.0;
-                // SAFETY: ALGS only contains modulator indices < OPS.
-                if m0 != NONE {
-                    pm += unsafe { *out.get_unchecked(m0 as usize) };
-                }
-                if m1 != NONE {
-                    pm += unsafe { *out.get_unchecked(m1 as usize) };
-                }
-                let phase_mod = pm * MOD_DEPTH;
-                let s = if i == OPS - 1 && do_fb {
-                    // Yamaha-style loop: two-sample average (delays the
-                    // chaos threshold ~2×) on the post-envelope tap, so
-                    // feedback decays with the note instead of ringing.
-                    let fb_in = (op.prev_out + op.prev_out2) * 0.5;
-                    let s = Self::sine(self.lut, op.phase + phase_mod + fb * fb_in);
-                    op.prev_out2 = op.prev_out;
-                    op.prev_out = s * op.env;
-                    s
-                } else {
-                    Self::sine(self.lut, op.phase + phase_mod)
-                };
-                op.out = s * op.env * op.level;
-                out[i] = op.out; // modulators read their inputs from here
-                op.phase += op.inc;
-                while op.phase >= 1.0 {
-                    op.phase -= 1.0;
-                }
+                    || (op.env < 0.0005 && !matches!(op.stage, Stage::Attack)));
+                live_any |= live[i];
             }
-            if !active_any {
+            if !live_any {
                 v.active = false;
                 continue;
             }
-            let mut sum = 0.0;
-            for (i, o) in out.iter().enumerate() {
-                if carriers & (1 << i) != 0 {
-                    sum += o;
+            for i in (0..OPS).rev() {
+                if live[i] {
+                    Self::render_op_span(
+                        &mut v.ops[i],
+                        self.lut,
+                        &mut obuf,
+                        i,
+                        mods[i],
+                        &live,
+                        fb,
+                        do_fb,
+                        0..CHUNK - 1,
+                    );
                 }
+            }
+            // Envelope stage transitions — the pre-refactor "tick" slot,
+            // i.e. the last sample of each chunk.
+            for op in v.ops.iter_mut() {
+                match op.stage {
+                    Stage::Attack if op.env >= 1.0 => {
+                        op.env = 1.0;
+                        op.stage = Stage::Decay;
+                        op.env_step = -op.d_dec;
+                    }
+                    Stage::Decay if op.env <= op.sus => {
+                        op.env = op.sus;
+                        // sus==0 ops are done — Idle frees them (zombie
+                        // voices otherwise sit at env=0 forever, still
+                        // burning polyphony and per-sample cost).
+                        op.stage = if op.sus > 0.0 {
+                            Stage::Sustain
+                        } else {
+                            Stage::Idle
+                        };
+                        op.env_step = 0.0;
+                    }
+                    Stage::Release if op.env <= 0.0 => {
+                        op.env = 0.0;
+                        op.stage = Stage::Idle;
+                        op.env_step = 0.0;
+                    }
+                    _ => {}
+                }
+            }
+            // Pass 2: the boundary sample under the post-transition state.
+            // Transitions can only kill ops (never revive them), so a
+            // freshly-idle op keeps its zeroed slot and feeds silence.
+            let mut live2 = [false; OPS];
+            let mut live2_any = false;
+            for (i, op) in v.ops.iter_mut().enumerate() {
+                live2[i] = !(matches!(op.stage, Stage::Idle)
+                    || op.level <= 0.0
+                    || (op.env < 0.0005 && !matches!(op.stage, Stage::Attack)));
+                live2_any |= live2[i];
+            }
+            for i in (0..OPS).rev() {
+                if live2[i] {
+                    Self::render_op_span(
+                        &mut v.ops[i],
+                        self.lut,
+                        &mut obuf,
+                        i,
+                        mods[i],
+                        &live2,
+                        fb,
+                        do_fb,
+                        CHUNK - 1..CHUNK,
+                    );
+                }
+            }
+            if !live2_any {
+                v.active = false;
             }
             // Static gain staging — no dynamic bus ducking (audibly pumps
             // on sustained chords; learned on the subtractive engine too).
             // -9 dB per-voice headroom + 1/√n carrier normalization.
             // Velocity is quadratic with a small floor: soft playing is
             // ~17 dB down from full instead of ~12, so ghost notes ghost.
-            let vel = 0.15 + 0.85 * v.vel * v.vel;
-            let s = sum * 0.30 * norm * vel * self.patch.master_volume;
-            mix.left += s * v.pan_l;
-            mix.right += s * v.pan_r;
+            let g = 0.30
+                * norm
+                * (0.15 + 0.85 * v.vel * v.vel)
+                * self.patch.master_volume;
+            let gl = g * v.pan_l;
+            let gr = g * v.pan_r;
+            let mut acc = [0.0f32; CHUNK];
+            let mut first = true;
+            for i in 0..OPS {
+                if live[i] && carriers & (1 << i) != 0 {
+                    if first {
+                        acc.copy_from_slice(&obuf[i]);
+                        first = false;
+                    } else {
+                        for k in 0..CHUNK {
+                            acc[k] += obuf[i][k];
+                        }
+                    }
+                }
+            }
+            for k in 0..CHUNK {
+                mix[k].left += acc[k] * gl;
+                mix[k].right += acc[k] * gr;
+            }
         }
         // Global FX — gated so a disabled effect costs nothing.
         if self.chorus_on {
-            mix = self.chorus.process_stereo(mix);
+            for s in mix.iter_mut() {
+                *s = self.chorus.process_stereo(*s);
+            }
         }
         if self.delay_on {
-            mix = self.delay.process_stereo(mix);
+            for s in mix.iter_mut() {
+                *s = self.delay.process_stereo(*s);
+            }
         }
-        mix
+        self.buf = mix;
+    }
+
+    /// Render `op` over `range` samples into `obuf[i]`. Hot fields are
+    /// copied to locals for the span and stored back after — no per-sample
+    /// OpState loads/stores. `srcs` are the already-rendered higher op
+    /// buffers (ALGS only feeds higher indices into lower ones).
+    /// Separate inner loops per modulation shape keep the spans branch-free.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn render_op_span(
+        op: &mut OpState,
+        lut: &[f32],
+        obuf: &mut [[f32; CHUNK]; OPS],
+        i: usize,
+        [m0, m1]: [u8; 2],
+        live: &[bool; OPS],
+        fb: f32,
+        do_fb: bool,
+        range: core::ops::Range<usize>,
+    ) {
+        let (lo, hi) = (range.start, range.end);
+        let (dst, srcs) = obuf[i..].split_first_mut().unwrap();
+        let src = |m: u8| -> Option<&[f32; CHUNK]> {
+            if m != NONE && live[m as usize] {
+                Some(&srcs[m as usize - i - 1])
+            } else {
+                None
+            }
+        };
+        let b0 = src(m0);
+        let b1 = src(m1);
+        let mut phase = op.phase;
+        let inc = op.inc;
+        let mut env = op.env;
+        let env_step = op.env_step;
+        let level = op.level;
+        if i == OPS - 1 && do_fb {
+            // Yamaha-style loop: two-sample average (delays the chaos
+            // threshold ~2×) on the post-envelope tap, so feedback decays
+            // with the note instead of ringing.
+            let mut p1 = op.prev_out;
+            let mut p2 = op.prev_out2;
+            for k in lo..hi {
+                env = (env + env_step).clamp(0.0, 1.0);
+                let fb_in = (p1 + p2) * 0.5;
+                let p = phase.wrapping_add(Self::pm_to_u32(fb * fb_in));
+                let s = Self::sine_u32(lut, p);
+                p2 = p1;
+                p1 = s * env;
+                dst[k] = s * env * level;
+                phase = phase.wrapping_add(inc);
+            }
+            op.prev_out = p1;
+            op.prev_out2 = p2;
+        } else if let (Some(b0), Some(b1)) = (b0, b1) {
+            for k in lo..hi {
+                env = (env + env_step).clamp(0.0, 1.0);
+                let pm = (b0[k] + b1[k]) * MOD_DEPTH;
+                let p = phase.wrapping_add(Self::pm_to_u32(pm));
+                let s = Self::sine_u32(lut, p);
+                dst[k] = s * env * level;
+                phase = phase.wrapping_add(inc);
+            }
+        } else if let Some(b0) = b0.or(b1) {
+            for k in lo..hi {
+                env = (env + env_step).clamp(0.0, 1.0);
+                let pm = b0[k] * MOD_DEPTH;
+                let p = phase.wrapping_add(Self::pm_to_u32(pm));
+                let s = Self::sine_u32(lut, p);
+                dst[k] = s * env * level;
+                phase = phase.wrapping_add(inc);
+            }
+        } else {
+            for k in lo..hi {
+                env = (env + env_step).clamp(0.0, 1.0);
+                let s = Self::sine_u32(lut, phase);
+                dst[k] = s * env * level;
+                phase = phase.wrapping_add(inc);
+            }
+        }
+        op.phase = phase;
+        op.env = env;
+        op.out = dst[hi - 1];
     }
 
     /// Apply a full preset: patch params + live voice retune (ratio/level
@@ -554,7 +717,7 @@ impl FmEngine {
                 let mult = self.bend_mult();
                 let ratio = self.ratio(i);
                 for voice in self.voices.iter_mut().filter(|v| v.active) {
-                    voice.ops[i].inc = voice.freq * mult * ratio / self.sr;
+                    voice.ops[i].inc = Self::turns_to_u32(voice.freq * mult * ratio / self.sr);
                 }
             }
             FmParam::OpLevel(i) => {
@@ -806,8 +969,8 @@ mod tests {
         let inc_before = e.voices[0].ops[0].inc;
         e.receive_event(SynthEvent::pitch_bend(1.0));
         let inc_after = e.voices[0].ops[0].inc;
-        let ratio = inc_after / inc_before;
-        assert!((ratio - 2f32.powf(2.0 / 12.0)).abs() < 0.01, "ratio={ratio}");
+        let ratio = inc_after as f64 / inc_before as f64;
+        assert!((ratio - 2f64.powf(2.0 / 12.0)).abs() < 0.01, "ratio={ratio}");
     }
 
     #[test]
@@ -820,6 +983,25 @@ mod tests {
         e.set_param(FmParam::OpLevel(0), 1.0);
         e.set_param(FmParam::Algorithm, 7.0);
         assert!(render_n(&mut e, 4410) > 0.0);
+    }
+
+    #[test]
+    fn warm_pad_sustains_audibly() {
+        // Ex-tests/padtest.rs: Warm Pad must still be audible in its
+        // sustain window after 2 s with 5 voices held.
+        let mut e = FmEngine::new(6, 44100);
+        e.apply_preset(&factory_bank()[5]);
+        for n in [60u8, 64, 67, 72, 76] {
+            e.receive_event(SynthEvent::note_on_midi(n, 108));
+        }
+        let mut peak_sus = 0.0f32;
+        for i in 0..(44100 * 3) {
+            let s = e.next_sample_stereo();
+            if i > 44100 * 2 {
+                peak_sus = peak_sus.max(s.left.abs());
+            }
+        }
+        assert!(peak_sus > 0.01, "sustain is near-silent: {peak_sus}");
     }
 
     #[test]
