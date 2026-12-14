@@ -28,7 +28,7 @@ const CHUNK: usize = 64;
 /// access pays the external bus (measured: render spikes >7 ms under
 /// Wi-Fi contention). Same for the 16 KB sine LUT — it lives in a
 /// static so it sits in internal DRAM, populated once.
-const VOICE_POOL: usize = 8;
+const VOICE_POOL: usize = 12;
 static LUT: std::sync::OnceLock<[f32; LUT_SIZE]> = std::sync::OnceLock::new();
 /// Feedback excursion cap in turns (param² × this). ±0.75 turns ≈ ±1.5π —
 /// roughly the DX7's maximum, reached only at full slider throw.
@@ -90,7 +90,7 @@ pub enum FmParam {
     OpSustain(u8),    // 0..1
     OpRelease(u8),    // 0..1 -> seconds curve
     MasterVolume,     // 0..1
-    VoiceCap,         // 1..8
+    VoiceCap,         // 1..12
     Bpm,              // 20..300 (retained for future tempo-synced features)
     ChorusOn,         // on = v >= 0.5
     ChorusRate,       // Hz, 0.1..5
@@ -592,14 +592,10 @@ impl FmEngine {
         }
         // Global FX — gated so a disabled effect costs nothing.
         if self.chorus_on {
-            for s in mix.iter_mut() {
-                *s = self.chorus.process_stereo(*s);
-            }
+            self.chorus.process_block(&mut mix);
         }
         if self.delay_on {
-            for s in mix.iter_mut() {
-                *s = self.delay.process_stereo(*s);
-            }
+            self.delay.process_block(&mut mix);
         }
         self.buf = mix;
     }
@@ -657,7 +653,29 @@ impl FmEngine {
             op.prev_out = p1;
             op.prev_out2 = p2;
         } else if let (Some(b0), Some(b1)) = (b0, b1) {
-            for k in lo..hi {
+            // Two samples per iteration: the FPU-latency-bound dependent
+            // chain (load → trunc.s → LUT loads → lerp) stalls ~90 cycles
+            // per sample; two independent chains interleave the stalls.
+            // Math/order per sample is identical — bit-identical output.
+            let inc2 = inc.wrapping_add(inc);
+            let mut k = lo;
+            while k + 1 < hi {
+                let env0 = (env + env_step).clamp(0.0, 1.0);
+                let env1 = (env0 + env_step).clamp(0.0, 1.0);
+                env = env1;
+                let pm0 = (b0[k] + b1[k]) * MOD_DEPTH;
+                let pm1 = (b0[k + 1] + b1[k + 1]) * MOD_DEPTH;
+                let p0 = phase.wrapping_add(Self::pm_to_u32(pm0));
+                let ph1 = phase.wrapping_add(inc);
+                let p1 = ph1.wrapping_add(Self::pm_to_u32(pm1));
+                let s0 = Self::sine_u32(lut, p0);
+                let s1 = Self::sine_u32(lut, p1);
+                dst[k] = s0 * env0 * level;
+                dst[k + 1] = s1 * env1 * level;
+                phase = phase.wrapping_add(inc2);
+                k += 2;
+            }
+            if k < hi {
                 env = (env + env_step).clamp(0.0, 1.0);
                 let pm = (b0[k] + b1[k]) * MOD_DEPTH;
                 let p = phase.wrapping_add(Self::pm_to_u32(pm));
@@ -666,7 +684,25 @@ impl FmEngine {
                 phase = phase.wrapping_add(inc);
             }
         } else if let Some(b0) = b0.or(b1) {
-            for k in lo..hi {
+            let inc2 = inc.wrapping_add(inc);
+            let mut k = lo;
+            while k + 1 < hi {
+                let env0 = (env + env_step).clamp(0.0, 1.0);
+                let env1 = (env0 + env_step).clamp(0.0, 1.0);
+                env = env1;
+                let pm0 = b0[k] * MOD_DEPTH;
+                let pm1 = b0[k + 1] * MOD_DEPTH;
+                let p0 = phase.wrapping_add(Self::pm_to_u32(pm0));
+                let ph1 = phase.wrapping_add(inc);
+                let p1 = ph1.wrapping_add(Self::pm_to_u32(pm1));
+                let s0 = Self::sine_u32(lut, p0);
+                let s1 = Self::sine_u32(lut, p1);
+                dst[k] = s0 * env0 * level;
+                dst[k + 1] = s1 * env1 * level;
+                phase = phase.wrapping_add(inc2);
+                k += 2;
+            }
+            if k < hi {
                 env = (env + env_step).clamp(0.0, 1.0);
                 let pm = b0[k] * MOD_DEPTH;
                 let p = phase.wrapping_add(Self::pm_to_u32(pm));
@@ -675,7 +711,20 @@ impl FmEngine {
                 phase = phase.wrapping_add(inc);
             }
         } else {
-            for k in lo..hi {
+            let inc2 = inc.wrapping_add(inc);
+            let mut k = lo;
+            while k + 1 < hi {
+                let env0 = (env + env_step).clamp(0.0, 1.0);
+                let env1 = (env0 + env_step).clamp(0.0, 1.0);
+                env = env1;
+                let s0 = Self::sine_u32(lut, phase);
+                let s1 = Self::sine_u32(lut, phase.wrapping_add(inc));
+                dst[k] = s0 * env0 * level;
+                dst[k + 1] = s1 * env1 * level;
+                phase = phase.wrapping_add(inc2);
+                k += 2;
+            }
+            if k < hi {
                 env = (env + env_step).clamp(0.0, 1.0);
                 let s = Self::sine_u32(lut, phase);
                 dst[k] = s * env * level;

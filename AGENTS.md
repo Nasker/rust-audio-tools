@@ -73,8 +73,15 @@ opt-level=0 workaround for Xtensa serde-f32 code generation; DSP remains optimiz
   loops cost ~170 cyc/op/sample in OpState loads/stores — keep it chunked.
 - Never use i64/u64 math on the per-sample path (LX7 has no 64-bit multiply;
   a Q31 oscillator was measured 15% slower — see RustInSynth/FIXEDPOINT_PLAN.md).
-- Measured: idle ~134 µs, ~390 µs per sustained 4-op voice, chorus+delay
-  ~800 µs; 8 sustained voices + chorus + delay ≈ 4.07 ms avg, 0 lates.
+- Measured (pool 12, 2-sample interleaved op loops, block chorus/delay):
+  idle ~140 µs, ~367 µs per sustained 4-op voice, chorus+delay ~460 µs;
+  8 sustained + FX ≈ 3.54 ms avg / 4.99 ms worst, 0 lates; 12 sustained +
+  FX ≈ 5.0 ms avg with occasional lates (fine for decaying patches only).
+- `/stats` also reports `up` (s since boot) and `rst_s` (reset reason) —
+  use them to tell a reboot from a network blip.
+- `Chorus::process_block` / `Delay::process_block` (rinsynth-dsp) are the
+  block equivalents of `process_stereo` (delay bit-exact, chorus ≤1e-6);
+  the subtractive engine still uses the per-sample path.
 - `tests/golden_chunked.rs` A/Bs against a frozen copy of the pre-chunk
   engine (`tests/ref_engine/`); strict bounds apply to the first 4096 samples
   because the reference's f32 phase drifts over long renders.

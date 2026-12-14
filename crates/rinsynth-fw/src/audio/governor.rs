@@ -190,5 +190,9 @@ mod tests {
             }
         }
         assert_eq!(g.cap(), 8);
+        // FM firmware pool: a 12-pool governor clamps an over-pool ceiling.
+        let mut g = Governor::new(12);
+        g.observe(0, 1000, 20);
+        assert_eq!(g.cap(), 12);
     }
 }

@@ -225,6 +225,85 @@ impl Delay {
             input.right * (1.0 - eff_mix) + delayed_r * eff_mix,
         )
     }
+
+    /// Block equivalent of `process_stereo` on each sample in order.
+    /// Params/mods can't change mid-call, so every loop-invariant is
+    /// hoisted; the per-sample math and its order are identical, making
+    /// the output bit-identical. Two loops so the ping-pong branch
+    /// leaves the inner loop.
+    #[link_section = ".iram1.text"]
+    pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        let eff_time = (self.delay_time + self.time_mod).clamp(0.001, 2.0);
+        let eff_feedback = (self.feedback + self.feedback_mod).clamp(0.0, 0.95);
+        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
+        let delay_samples = ((eff_time * self.sample_rate as f32) as usize).max(1);
+        let dry = 1.0 - eff_mix;
+        let dl = &mut self.delay_line_l;
+        let dr = &mut self.delay_line_r;
+        // SAFETY (both loops): write_pos and every read index are masked
+        // to < buffer.len() by `& mask`, so unchecked indexing is in-bounds.
+        if self.ping_pong {
+            for s in buf.iter_mut() {
+                let delayed_l = unsafe {
+                    *dl.buffer
+                        .get_unchecked(dl.write_pos.wrapping_sub(delay_samples) & dl.mask)
+                } as f32
+                    * DL_UNSCALE;
+                let delayed_r = unsafe {
+                    *dr.buffer
+                        .get_unchecked(dr.write_pos.wrapping_sub(delay_samples) & dr.mask)
+                } as f32
+                    * DL_UNSCALE;
+                // Ping-pong: L feeds into R, R feeds into L
+                unsafe {
+                    *dl.buffer.get_unchecked_mut(dl.write_pos) = ((s.left
+                        + delayed_r * eff_feedback)
+                        * DL_SCALE)
+                        .clamp(-32768.0, 32767.0) as i16;
+                    *dr.buffer.get_unchecked_mut(dr.write_pos) = ((s.right
+                        + delayed_l * eff_feedback)
+                        * DL_SCALE)
+                        .clamp(-32768.0, 32767.0) as i16;
+                }
+                dl.write_pos = (dl.write_pos + 1) & dl.mask;
+                dr.write_pos = (dr.write_pos + 1) & dr.mask;
+                *s = StereoSample::new(
+                    s.left * dry + delayed_l * eff_mix,
+                    s.right * dry + delayed_r * eff_mix,
+                );
+            }
+        } else {
+            for s in buf.iter_mut() {
+                let delayed_l = unsafe {
+                    *dl.buffer
+                        .get_unchecked(dl.write_pos.wrapping_sub(delay_samples) & dl.mask)
+                } as f32
+                    * DL_UNSCALE;
+                let delayed_r = unsafe {
+                    *dr.buffer
+                        .get_unchecked(dr.write_pos.wrapping_sub(delay_samples) & dr.mask)
+                } as f32
+                    * DL_UNSCALE;
+                // Standard stereo delay
+                unsafe {
+                    *dl.buffer.get_unchecked_mut(dl.write_pos) = ((s.left
+                        + delayed_l * eff_feedback)
+                        * DL_SCALE)
+                        .clamp(-32768.0, 32767.0) as i16;
+                    *dr.buffer.get_unchecked_mut(dr.write_pos) = ((s.right
+                        + delayed_r * eff_feedback)
+                        * DL_SCALE)
+                        .clamp(-32768.0, 32767.0) as i16;
+                }
+                dl.write_pos = (dl.write_pos + 1) & dl.mask;
+                dr.write_pos = (dr.write_pos + 1) & dr.mask;
+                *s = StereoSample::new(
+                    s.left * dry + delayed_l * eff_mix,
+                    s.right * dry + delayed_r * eff_mix,
+                );
+            }
+        }
+    }
 }
 
 impl Effect for Delay {
@@ -616,6 +695,87 @@ impl Chorus {
             input.left * (1.0 - eff_mix) + delayed_l * eff_mix,
             input.right * (1.0 - eff_mix) + delayed_r * eff_mix,
         )
+    }
+
+    /// Block equivalent of `process_stereo` on each sample in order with
+    /// the params/mods frozen at call time. Everything loop-invariant is
+    /// hoisted (eff_rate + the powf when rate_mod ≠ 0, lfo step, eff
+    /// clamps, and the ms→samples constants folded into `center`/`half`,
+    /// so delay_samples = center + lfo*half). The folded constants shift
+    /// last-ulp results vs process_stereo — equivalence is ~1e-5, not
+    /// bit-exact.
+    #[link_section = ".iram1.text"]
+    pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        #[inline(always)]
+        fn fast_sin01(p: f32) -> f32 {
+            let x = p - 0.5;
+            4.0 * x * (1.0 - 2.0 * x.abs())
+        }
+        let eff_rate = if self.rate_mod == 0.0 {
+            self.rate
+        } else {
+            (self.rate * 4.0f32.powf(self.rate_mod)).clamp(0.05, 20.0)
+        };
+        let lfo_step = eff_rate / self.sample_rate as f32;
+        let eff_depth = (self.depth + self.depth_mod * 5.0).clamp(0.0, 15.0);
+        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
+        let dry = 1.0 - eff_mix;
+        let ms = 0.001 * self.sample_rate as f32;
+        let center = 7.0 * ms;
+        let half = eff_depth * 0.5 * ms;
+        let dl = &mut self.delay_line_l;
+        let dr = &mut self.delay_line_r;
+        for s in buf.iter_mut() {
+            let lfo_l = fast_sin01(self.lfo_phase);
+            let mut pr = self.lfo_phase + self.stereo_spread;
+            if pr >= 1.0 {
+                pr -= 1.0;
+            }
+            let lfo_r = fast_sin01(pr);
+            self.lfo_phase += lfo_step;
+            if self.lfo_phase >= 1.0 {
+                self.lfo_phase -= 1.0;
+            }
+            let delay_samples_l = center + lfo_l * half;
+            let delay_samples_r = center + lfo_r * half;
+
+            // Write first, then read — read_interpolated uses the already
+            // advanced write_pos, same as process_stereo.
+            // SAFETY: write_pos is always masked to < buffer.len().
+            unsafe {
+                *dl.buffer.get_unchecked_mut(dl.write_pos) =
+                    (s.left * DL_SCALE).clamp(-32768.0, 32767.0) as i16;
+                *dr.buffer.get_unchecked_mut(dr.write_pos) =
+                    (s.right * DL_SCALE).clamp(-32768.0, 32767.0) as i16;
+            }
+            dl.write_pos = (dl.write_pos + 1) & dl.mask;
+            dr.write_pos = (dr.write_pos + 1) & dr.mask;
+
+            let d0_l = delay_samples_l as usize;
+            let fr_l = delay_samples_l - d0_l as f32;
+            let i0_l = dl.write_pos.wrapping_sub(d0_l) & dl.mask;
+            let i1_l = i0_l.wrapping_sub(1) & dl.mask;
+            let d0_r = delay_samples_r as usize;
+            let fr_r = delay_samples_r - d0_r as f32;
+            let i0_r = dr.write_pos.wrapping_sub(d0_r) & dr.mask;
+            let i1_r = i0_r.wrapping_sub(1) & dr.mask;
+            // SAFETY: all indices are masked to < buffer.len().
+            let (s1_l, s2_l, s1_r, s2_r) = unsafe {
+                (
+                    *dl.buffer.get_unchecked(i0_l) as f32,
+                    *dl.buffer.get_unchecked(i1_l) as f32,
+                    *dr.buffer.get_unchecked(i0_r) as f32,
+                    *dr.buffer.get_unchecked(i1_r) as f32,
+                )
+            };
+            let delayed_l = (s1_l + fr_l * (s2_l - s1_l)) * DL_UNSCALE;
+            let delayed_r = (s1_r + fr_r * (s2_r - s1_r)) * DL_UNSCALE;
+
+            *s = StereoSample::new(
+                s.left * dry + delayed_l * eff_mix,
+                s.right * dry + delayed_r * eff_mix,
+            );
+        }
     }
 }
 
@@ -1107,6 +1267,78 @@ mod tests {
             "tail stuck at quantization floor: {}",
             peaks[39]
         );
+    }
+
+    /// Deterministic test signal: enveloped ~440 Hz sine + xorshift noise.
+    fn test_signal(n: usize) -> Vec<StereoSample> {
+        let mut rng = 0x12345678u32;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let noise = (rng as i32 as f32 / i32::MAX as f32) * 0.02;
+            let env = 1.0 - (i as f32 / n as f32) * 0.5;
+            let s = ((i as f32 * 440.0 / 44100.0) * std::f32::consts::TAU).sin() * env * 0.6;
+            let l = (s + noise).clamp(-1.5, 1.5);
+            out.push(StereoSample::new(l, l * 0.9));
+        }
+        out
+    }
+
+    /// process_block must be bit-identical to per-sample process_stereo
+    /// (all hoisted values are loop-invariant; per-sample order unchanged).
+    #[test]
+    fn delay_process_block_exact() {
+        for ping_pong in [true, false] {
+            let mut a = Delay::new(44100);
+            let mut b = Delay::new(44100);
+            for d in [&mut a, &mut b] {
+                d.set_delay_time(0.004); // 176 samples: echoes + feedback land inside the 768-sample signal
+                d.set_feedback(0.6);
+                d.set_mix(0.4);
+                d.set_ping_pong(ping_pong);
+            }
+            let input = test_signal(768);
+            let mut block = input.clone();
+            b.process_block(&mut block);
+            for (i, (inp, out)) in input.iter().zip(block.iter()).enumerate() {
+                let expect = a.process_stereo(*inp);
+                assert_eq!(expect.left, out.left, "pp={ping_pong} sample {i} left");
+                assert_eq!(expect.right, out.right, "pp={ping_pong} sample {i} right");
+            }
+        }
+    }
+
+    /// Chorus folds the ms→samples constants, so block-vs-sample equality
+    /// is ~1e-5 rather than bit-exact — report the worst seen.
+    #[test]
+    fn chorus_process_block_close() {
+        for with_mods in [false, true] {
+            let mut a = Chorus::new(44100);
+            let mut b = Chorus::new(44100);
+            for c in [&mut a, &mut b] {
+                c.set_rate(1.7);
+                c.set_depth(4.2);
+                c.set_mix(0.45);
+                if with_mods {
+                    c.set_mods(0.3, 0.2, 0.1);
+                }
+            }
+            let input = test_signal(768);
+            let mut block = input.clone();
+            b.process_block(&mut block);
+            let mut worst = 0.0f32;
+            for (i, (inp, out)) in input.iter().zip(block.iter()).enumerate() {
+                let expect = a.process_stereo(*inp);
+                let d = (expect.left - out.left)
+                    .abs()
+                    .max((expect.right - out.right).abs());
+                worst = worst.max(d);
+                assert!(d <= 1e-5, "mods={with_mods} sample {i} diff {d}");
+            }
+            eprintln!("chorus_process_block mods={with_mods} worst_diff={worst:.9}");
+        }
     }
 
     /// Stage 3 gate: stored-sample quantization must not bleed into the dry

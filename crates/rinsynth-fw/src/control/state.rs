@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Largest voice pool any firmware exposes — the user ceiling clamps to this;
 /// each firmware's own governor still enforces its (possibly smaller) pool.
-pub const MAX_VOICE_POOL: usize = 8;
+pub const MAX_VOICE_POOL: usize = 12;
 
 /// UI-configured polyphony ceiling — the audio-loop governor reads this every
 /// block and clamps its adaptive cap to it.

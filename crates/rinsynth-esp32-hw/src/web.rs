@@ -513,14 +513,36 @@ unsafe extern "C" fn ota_status_get(req: *mut httpd_req_t) -> esp_err_t {
 /// Zeros until the audio task's first monitor window publishes.
 unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
     let (avg, worst, lates, cap) = control::render_stats();
+    let rst = esp_idf_sys::esp_reset_reason() as i32;
+    let rst_s = match rst as u32 {
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_POWERON => "POWERON",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_EXT => "EXT",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_SW => "SW",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_PANIC => "PANIC",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_INT_WDT => "INT_WDT",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_TASK_WDT => "TASK_WDT",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_WDT => "WDT",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_DEEPSLEEP => "DEEPSLEEP",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_BROWNOUT => "BROWNOUT",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_SDIO => "SDIO",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_USB => "USB",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_JTAG => "JTAG",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_EFUSE => "EFUSE",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_PWR_GLITCH => "PWR_GLITCH",
+        esp_idf_sys::esp_reset_reason_t_ESP_RST_CPU_LOCKUP => "CPU_LOCKUP",
+        _ => "UNKNOWN",
+    };
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{}}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\"}}",
         avg,
         worst,
         lates,
         control::active_voices(),
         cap,
-        rinsynth_fw::audio::BLOCK_US
+        rinsynth_fw::audio::BLOCK_US,
+        esp_idf_sys::esp_timer_get_time() / 1_000_000,
+        rst,
+        rst_s
     );
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
