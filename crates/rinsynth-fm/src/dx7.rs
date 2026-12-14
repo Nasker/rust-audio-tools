@@ -1115,7 +1115,10 @@ impl BlockProcess for Delay {
 pub enum Dx7Param {
     Algorithm,      // 0..31
     Feedback,       // 0..7
-    OpLevel(u8),    // internal op index 0..5, value 0..99
+    /// Normalized 0..1 → DX7 output level 0..99 (same slider semantics
+    /// as the envelope-rate setters below — the only op param the
+    /// web/OLED drives, so it shares their convention).
+    OpLevel(u8),    // internal op index 0..5
     OpRateScale(u8),// internal op index, 0..7
     OpDetune(u8),   // internal op index, 0..14
     /// Envelope segment rates, normalized 0..1 → DX7 rate 0..99
@@ -1630,7 +1633,10 @@ impl Dx7Engine {
                 p.custom_flags = None;
             }
             Dx7Param::Feedback => p.feedback = (v.clamp(0.0, 7.0)) as u8,
-            Dx7Param::OpLevel(i) => p.ops[(i as usize).min(5)].out_level = v.clamp(0.0, 99.0) as u8,
+            Dx7Param::OpLevel(i) => {
+                p.ops[(i as usize).min(5)].out_level =
+                    (v.clamp(0.0, 1.0) * 99.0).round() as u8
+            }
             Dx7Param::OpRateScale(i) => {
                 p.ops[(i as usize).min(5)].rate_scale = v.clamp(0.0, 7.0) as u8
             }
