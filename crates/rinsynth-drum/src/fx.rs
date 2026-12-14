@@ -1,0 +1,156 @@
+//! Electribe-style send-FX loop: the parts' send bus feeds up to three
+//! serial effect slots, each selectable. Wet-only — dry never reaches the
+//! bus, so all effects run at 100% mix and the result is summed back into
+//! the master.
+
+use rinsynth_dsp::{Chorus, Delay, Distortion, Reverb};
+use rinsynth_dsp::effects::DistortionType;
+use rinsynth_model::types::{SampleRate, StereoSample};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum FxKind {
+    Off,
+    Delay,
+    Reverb,
+    Distortion,
+    Chorus,
+}
+
+impl FxKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FxKind::Off => "off",
+            FxKind::Delay => "delay",
+            FxKind::Reverb => "reverb",
+            FxKind::Distortion => "dist",
+            FxKind::Chorus => "chorus",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "delay" => FxKind::Delay,
+            "reverb" | "verb" => FxKind::Reverb,
+            "dist" | "distortion" => FxKind::Distortion,
+            "chorus" => FxKind::Chorus,
+            _ => FxKind::Off,
+        }
+    }
+}
+
+enum FxSlot {
+    Off,
+    Delay(Delay),
+    Reverb(Reverb),
+    Dist(Distortion),
+    Chorus(Chorus),
+}
+
+impl FxSlot {
+    #[inline]
+    fn process(&mut self, s: StereoSample) -> StereoSample {
+        match self {
+            FxSlot::Delay(d) => d.process_stereo(s),
+            FxSlot::Reverb(r) => r.process_stereo(s),
+            FxSlot::Dist(d) => d.process_stereo(s),
+            FxSlot::Chorus(c) => c.process_stereo(s),
+            FxSlot::Off => s,
+        }
+    }
+
+    /// Slot params p0/p1, normalized 0..1, kind-specific:
+    /// - delay: p0 = time 20 ms..1 s, p1 = feedback; ping-pong on, mix 1.0
+    /// - reverb: p0 = room size, p1 = damping; mix 1.0
+    /// - dist:   p0 = drive 1..10, p1 = mix
+    /// - chorus: p0 = rate, p1 = depth; mix 1.0
+    fn set_param(&mut self, which: u8, v: f32) {
+        match self {
+            FxSlot::Delay(d) => match which {
+                    0 => d.set_delay_time_slewed(0.02 + v * 0.98),
+                    _ => d.set_feedback_slewed(v),
+                },
+            FxSlot::Reverb(r) => match which {
+                    0 => r.set_room_size(v),
+                    _ => r.set_damping(v),
+                },
+            FxSlot::Dist(d) => match which {
+                    0 => d.set_drive(1.0 + v * 9.0),
+                    _ => d.set_mix(v),
+                },
+            FxSlot::Chorus(c) => match which {
+                    0 => c.set_rate_slewed(0.05 + v * 4.95),
+                    _ => c.set_depth_slewed(v),
+                },
+            FxSlot::Off => {}
+        }
+    }
+}
+
+pub struct SendFx {
+    sr: SampleRate,
+    slots: [FxSlot; 3],
+}
+
+impl SendFx {
+    pub fn new(sample_rate: SampleRate) -> Self {
+        Self {
+            sr: sample_rate,
+            slots: [FxSlot::Off, FxSlot::Off, FxSlot::Off],
+        }
+    }
+
+    /// Rebuild a slot with a new effect kind. Params reset to usable
+    /// defaults (slot starts at the "subtractive-like" taste settings).
+    pub fn set_kind(&mut self, slot: usize, kind: FxKind) {
+        if slot >= 3 {
+            return;
+        }
+        let mut d = Delay::new(self.sr);
+        d.set_param_slew(true);
+        d.set_ping_pong(true);
+        d.set_mods(0.28, 0.35, 1.0);
+        let mut r = Reverb::new(self.sr);
+        r.set_room_size(0.6);
+        r.set_damping(0.5);
+        r.set_mix(1.0);
+        let mut t = Distortion::new();
+        t.set_type(DistortionType::Tube);
+        t.set_drive(2.5);
+        t.set_mix(1.0);
+        let mut c = Chorus::new(self.sr);
+        c.set_param_slew(true);
+        c.set_mods(0.8, 0.4, 1.0);
+        self.slots[slot] = match kind {
+            FxKind::Off => FxSlot::Off,
+            FxKind::Delay => FxSlot::Delay(d),
+            FxKind::Reverb => FxSlot::Reverb(r),
+            FxKind::Distortion => FxSlot::Dist(t),
+            FxKind::Chorus => FxSlot::Chorus(c),
+        };
+    }
+
+    pub fn kind(&self, slot: usize) -> FxKind {
+        match self.slots.get(slot) {
+            Some(FxSlot::Delay(_)) => FxKind::Delay,
+            Some(FxSlot::Reverb(_)) => FxKind::Reverb,
+            Some(FxSlot::Dist(_)) => FxKind::Distortion,
+            Some(FxSlot::Chorus(_)) => FxKind::Chorus,
+            _ => FxKind::Off,
+        }
+    }
+
+    pub fn set_param(&mut self, slot: usize, which: u8, v: f32) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.set_param(which, v);
+        }
+    }
+
+    /// Run the send bus through the (up to) three serial slots.
+    pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        for s in buf.iter_mut() {
+            for slot in self.slots.iter_mut() {
+                *s = slot.process(*s);
+            }
+        }
+    }
+}

@@ -28,6 +28,10 @@ pub enum MidiMessage {
     PitchBend(u16),
     /// Timing Clock (0xF8, 24 PPQN).
     Clock,
+    /// Transport: Start (0xFA) / Continue (0xFB) / Stop (0xFC).
+    Start,
+    Continue,
+    Stop,
 }
 
 /// Decode one 4-byte USB-MIDI event packet. Unsupported or empty packets
@@ -38,8 +42,14 @@ pub fn decode_usb_packet(p: [u8; 4]) -> Option<MidiMessage> {
     if p[0] == 0 {
         return None;
     }
-    if (cin == CIN_SINGLE_BYTE || cin == CIN_SYS_COMMON_1B) && status == 0xF8 {
-        return Some(MidiMessage::Clock);
+    if cin == CIN_SINGLE_BYTE || cin == CIN_SYS_COMMON_1B {
+        match status {
+            0xF8 => return Some(MidiMessage::Clock),
+            0xFA => return Some(MidiMessage::Start),
+            0xFB => return Some(MidiMessage::Continue),
+            0xFC => return Some(MidiMessage::Stop),
+            _ => {}
+        }
     }
     Some(match cin {
         CIN_NOTE_ON if d2 > 0 => MidiMessage::NoteOn { note: d1, velocity: d2 },
@@ -113,6 +123,19 @@ pub fn dispatch(msg: MidiMessage, clock: &mut ClockTracker, now_us: i64) {
             if let Some(bpm) = clock.tick(now_us) {
                 control::set_clock_bpm(bpm);
             }
+            control::push_rt_byte(0xF8);
+            return;
+        }
+        MidiMessage::Start => {
+            control::push_rt_byte(0xFA);
+            return;
+        }
+        MidiMessage::Continue => {
+            control::push_rt_byte(0xFB);
+            return;
+        }
+        MidiMessage::Stop => {
+            control::push_rt_byte(0xFC);
             return;
         }
         MidiMessage::ProgramChange(prog) => {

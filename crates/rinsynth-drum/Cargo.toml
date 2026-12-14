@@ -1,0 +1,9 @@
+[package]
+name = "rinsynth-drum"
+version = "0.1.0"
+edition = "2021"
+description = "808/909-style hybrid drum engine for RustInSynth firmwares — synthesized voices + optional per-part samples, pure Rust, host-testable"
+
+[dependencies]
+rinsynth-model = { path = "../rinsynth-model", default-features = false }
+rinsynth-dsp = { path = "../rinsynth-dsp" }

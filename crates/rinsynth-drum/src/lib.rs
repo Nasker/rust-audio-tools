@@ -1,0 +1,456 @@
+//! rinsynth-drum — 808/909-style hybrid drum engine.
+//!
+//! 12 mono parts, each either a synthesized model or a loaded sample, into
+//! a stereo mixer with per-part level/pan/send → a 3-slot serial send-FX
+//! chain → master drive + soft clip. An internal sample-accurate step
+//! sequencer (8 patterns × 16 steps, swing, internal BPM or 24 PPQN MIDI
+//! clock) triggers parts inside the render loop.
+//!
+//! Choke groups: closed/open hats are one physical cymbal — they cut each
+//! other. Everything else overlaps freely.
+
+mod dsp_util;
+mod fx;
+mod models;
+mod sample;
+mod sequencer;
+
+use rinsynth_model::types::{SampleRate, StereoSample};
+
+pub use fx::FxKind;
+pub use sample::SampleVoice;
+pub use sample::MAX_SAMPLES;
+pub use sequencer::{Pattern, Sequencer, StepFires, Transport, PATTERN_COUNT, STEPS};
+
+use models::{Bell, Clap, Cymbal, DrumVoice, Hat, Kick, Rim, Ride, Snare, Tom};
+
+/// The classic lineup, in part order. BD SD LT MT HT CH OH CY RD CP RS CB.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Bd = 0,
+    Sd,
+    Lt,
+    Mt,
+    Ht,
+    Ch,
+    Oh,
+    Cy,
+    Rd,
+    Cp,
+    Rs,
+    Cb,
+}
+
+pub const PART_COUNT: usize = 12;
+
+pub const PART_NAMES: [&str; PART_COUNT] = [
+    "BD", "SD", "LT", "MT", "HT", "CH", "OH", "CY", "RD", "CP", "RS", "CB",
+];
+
+impl Part {
+    pub fn from_index(i: usize) -> Option<Self> {
+        Some(match i {
+            0 => Part::Bd,
+            1 => Part::Sd,
+            2 => Part::Lt,
+            3 => Part::Mt,
+            4 => Part::Ht,
+            5 => Part::Ch,
+            6 => Part::Oh,
+            7 => Part::Cy,
+            8 => Part::Rd,
+            9 => Part::Cp,
+            10 => Part::Rs,
+            _ => Part::Cb,
+        })
+        .filter(|_| i < PART_COUNT)
+    }
+
+    /// GM-ish MIDI note for external triggering.
+    pub fn midi_note(&self) -> u8 {
+        match self {
+            Part::Bd => 36,
+            Part::Sd => 38,
+            Part::Lt => 43,
+            Part::Mt => 47,
+            Part::Ht => 50,
+            Part::Ch => 42,
+            Part::Oh => 46,
+            Part::Cy => 49,
+            Part::Rd => 51,
+            Part::Cp => 39,
+            Part::Rs => 37,
+            Part::Cb => 56,
+        }
+    }
+
+    pub fn from_midi_note(note: u8) -> Option<Self> {
+        Some(match note {
+            36 | 35 => Part::Bd,
+            38 | 40 => Part::Sd,
+            43 | 41 => Part::Lt,
+            45 | 47 => Part::Mt,
+            48 | 50 => Part::Ht,
+            42 | 44 => Part::Ch,
+            46 => Part::Oh,
+            49 | 52 | 55 | 57 => Part::Cy,
+            51 | 53 | 59 => Part::Rd,
+            39 => Part::Cp,
+            37 | 60 => Part::Rs,
+            54 | 56 => Part::Cb,
+            _ => return None,
+        })
+    }
+}
+
+/// Per-part generic controls, all normalized 0..1 (pan 0..1 = L..R).
+/// `tone` is model-specific color; the models document their mapping.
+#[derive(Clone, Copy)]
+pub struct PartParams {
+    pub tune: f32,
+    pub decay: f32,
+    pub tone: f32,
+    pub level: f32,
+    pub pan: f32,
+    pub send: f32,
+}
+
+impl Default for PartParams {
+    fn default() -> Self {
+        Self {
+            tune: 0.5,
+            decay: 0.5,
+            tone: 0.5,
+            level: 0.8,
+            pan: 0.5,
+            send: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum EngineKind {
+    Model,
+    Sample,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PartParam {
+    Tune,
+    Decay,
+    Tone,
+    Level,
+    Pan,
+    Send,
+}
+
+impl PartParam {
+    pub fn from_name(s: &str) -> Option<Self> {
+        Some(match s {
+            "tune" => PartParam::Tune,
+            "decay" => PartParam::Decay,
+            "tone" => PartParam::Tone,
+            "level" | "lvl" => PartParam::Level,
+            "pan" => PartParam::Pan,
+            "send" => PartParam::Send,
+            _ => return None,
+        })
+    }
+}
+
+/// Per-part voice slot: the synthesized model is chosen by part identity;
+/// a sample slot can shadow it.
+enum Voice {
+    Kick(Kick),
+    Snare(Snare),
+    Tom(Tom),
+    Hat(Hat),
+    Cymbal(Cymbal),
+    Ride(Ride),
+    Clap(Clap),
+    Rim(Rim),
+    Bell(Bell),
+}
+
+impl Voice {
+    fn for_part(part: Part, sr: SampleRate) -> Self {
+        match part {
+            Part::Bd => Voice::Kick(Kick::new(sr)),
+            Part::Sd => Voice::Snare(Snare::new(sr)),
+            Part::Lt => Voice::Tom(Tom::new(sr, 80.0)),
+            Part::Mt => Voice::Tom(Tom::new(sr, 125.0)),
+            Part::Ht => Voice::Tom(Tom::new(sr, 185.0)),
+            Part::Ch => Voice::Hat(Hat::new(sr, false)),
+            Part::Oh => Voice::Hat(Hat::new(sr, true)),
+            Part::Cy => Voice::Cymbal(Cymbal::new(sr)),
+            Part::Rd => Voice::Ride(Ride::new(sr)),
+            Part::Cp => Voice::Clap(Clap::new(sr)),
+            Part::Rs => Voice::Rim(Rim::new(sr)),
+            Part::Cb => Voice::Bell(Bell::new(sr)),
+        }
+    }
+}
+
+impl DrumVoice for Voice {
+    fn trigger(&mut self, vel: f32, p: &PartParams) {
+        match self {
+            Voice::Kick(v) => v.trigger(vel, p),
+            Voice::Snare(v) => v.trigger(vel, p),
+            Voice::Tom(v) => v.trigger(vel, p),
+            Voice::Hat(v) => v.trigger(vel, p),
+            Voice::Cymbal(v) => v.trigger(vel, p),
+            Voice::Ride(v) => v.trigger(vel, p),
+            Voice::Clap(v) => v.trigger(vel, p),
+            Voice::Rim(v) => v.trigger(vel, p),
+            Voice::Bell(v) => v.trigger(vel, p),
+        }
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        match self {
+            Voice::Kick(v) => v.next_sample(),
+            Voice::Snare(v) => v.next_sample(),
+            Voice::Tom(v) => v.next_sample(),
+            Voice::Hat(v) => v.next_sample(),
+            Voice::Cymbal(v) => v.next_sample(),
+            Voice::Ride(v) => v.next_sample(),
+            Voice::Clap(v) => v.next_sample(),
+            Voice::Rim(v) => v.next_sample(),
+            Voice::Bell(v) => v.next_sample(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        match self {
+            Voice::Kick(v) => v.active(),
+            Voice::Snare(v) => v.active(),
+            Voice::Tom(v) => v.active(),
+            Voice::Hat(v) => v.active(),
+            Voice::Cymbal(v) => v.active(),
+            Voice::Ride(v) => v.active(),
+            Voice::Clap(v) => v.active(),
+            Voice::Rim(v) => v.active(),
+            Voice::Bell(v) => v.active(),
+        }
+    }
+
+    fn choke(&mut self) {
+        match self {
+            Voice::Kick(v) => v.choke(),
+            Voice::Snare(v) => v.choke(),
+            Voice::Tom(v) => v.choke(),
+            Voice::Hat(v) => v.choke(),
+            Voice::Cymbal(v) => v.choke(),
+            Voice::Ride(v) => v.choke(),
+            Voice::Clap(v) => v.choke(),
+            Voice::Rim(v) => v.choke(),
+            Voice::Bell(v) => v.choke(),
+        }
+    }
+}
+
+struct PartSlot {
+    voice: Voice,
+    sample: SampleVoice,
+    engine: EngineKind,
+    params: PartParams,
+}
+
+/// The whole machine: parts + mixer + send FX + sequencer.
+pub struct DrumEngine {
+    sr: f32,
+    parts: Vec<PartSlot>,
+    pub seq: Sequencer,
+    send_fx: fx::SendFx,
+    /// Pre-clip master gain; 1.0 = unity, higher = driven.
+    drive: f32,
+    /// Scratch for the mono send bus.
+    send_buf: Vec<StereoSample>,
+}
+
+impl DrumEngine {
+    pub fn new(sample_rate: SampleRate) -> Self {
+        let parts = (0..PART_COUNT)
+            .map(|i| {
+                let part = Part::from_index(i).unwrap();
+                PartSlot {
+                    voice: Voice::for_part(part, sample_rate),
+                    sample: SampleVoice::new(sample_rate),
+                    engine: EngineKind::Model,
+                    params: PartParams::default(),
+                }
+            })
+            .collect();
+        Self {
+            sr: sample_rate as f32,
+            parts,
+            seq: Sequencer::new(sample_rate),
+            send_fx: fx::SendFx::new(sample_rate),
+            drive: 1.0,
+            send_buf: Vec::new(),
+        }
+    }
+
+    // -- triggers -------------------------------------------------------
+
+    /// Choke groups: hats are one cymbal — CH and OH cut each other.
+    /// The cut is a fast ~5 ms fade, not a hard stop (avoids the click).
+    fn apply_choke(&mut self, part: Part) {
+        if part == Part::Ch || part == Part::Oh {
+            let other = if part == Part::Ch { Part::Oh } else { Part::Ch };
+            self.parts[other as usize].voice.choke();
+            self.parts[other as usize].sample.choke();
+        }
+    }
+
+    /// Trigger a part; velocity 0..127 → 0..1. Chokes first, then fires
+    /// whichever engine is selected for the part.
+    pub fn trigger(&mut self, part: Part, velocity: u8) {
+        self.apply_choke(part);
+        let vel = (velocity as f32 / 127.0).clamp(0.0, 1.0);
+        let slot = &mut self.parts[part as usize];
+        match slot.engine {
+            EngineKind::Model => slot.voice.trigger(vel, &slot.params),
+            EngineKind::Sample => {
+                let p = slot.params;
+                slot.sample.trigger(vel, &p, self.sr)
+            }
+        }
+    }
+
+    /// MIDI note-on mapping; `None` for unmapped notes.
+    pub fn note_on(&mut self, note: u8, velocity: u8) {
+        if let Some(p) = Part::from_midi_note(note) {
+            self.trigger(p, velocity);
+        }
+    }
+
+    // -- params ---------------------------------------------------------
+
+    pub fn part_params(&self, part: Part) -> PartParams {
+        self.parts[part as usize].params
+    }
+
+    pub fn set_part_param(&mut self, part: Part, param: PartParam, v: f32) {
+        let p = &mut self.parts[part as usize].params;
+        match param {
+            PartParam::Tune => p.tune = v.clamp(0.0, 1.0),
+            PartParam::Decay => p.decay = v.clamp(0.0, 1.0),
+            PartParam::Tone => p.tone = v.clamp(0.0, 1.0),
+            PartParam::Level => p.level = v.clamp(0.0, 1.0),
+            PartParam::Pan => p.pan = v.clamp(0.0, 1.0),
+            PartParam::Send => p.send = v.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn set_engine(&mut self, part: Part, kind: EngineKind) {
+        self.parts[part as usize].engine = kind;
+    }
+
+    pub fn engine(&self, part: Part) -> EngineKind {
+        self.parts[part as usize].engine
+    }
+
+    /// Load (or replace) a part's sample slot. Mono f32, native rate.
+    pub fn load_sample(&mut self, part: Part, data: &[f32]) {
+        self.parts[part as usize].sample.set_sample(data);
+    }
+
+    pub fn has_sample(&self, part: Part) -> bool {
+        self.parts[part as usize].sample.has_sample()
+    }
+
+    // -- master / FX ----------------------------------------------------
+
+    /// Master drive into the output soft clip (0..1 → 1..6x pre-gain).
+    pub fn set_drive(&mut self, v: f32) {
+        self.drive = 1.0 + v.clamp(0.0, 1.0) * 5.0;
+    }
+
+    pub fn set_fx_kind(&mut self, slot: usize, kind: FxKind) {
+        self.send_fx.set_kind(slot, kind);
+    }
+
+    pub fn fx_kind(&self, slot: usize) -> FxKind {
+        self.send_fx.kind(slot)
+    }
+
+    pub fn set_fx_param(&mut self, slot: usize, which: u8, v: f32) {
+        self.send_fx.set_param(slot, which, v);
+    }
+
+    /// Any voice still sounding — UI/governor bookkeeping.
+    pub fn active_voices(&self) -> usize {
+        self.parts
+            .iter()
+            .filter(|p| p.voice.active() || p.sample.active())
+            .count()
+    }
+
+    // -- render ---------------------------------------------------------
+
+    /// Render voices into a slice: `out` gets the dry mix, `send` the
+    /// pre-FX send bus. Slices must be the same length.
+    fn render_segment(&mut self, out: &mut [StereoSample], send: &mut [StereoSample]) {
+        for (i, s) in out.iter_mut().enumerate() {
+            let mut dry = StereoSample::ZERO;
+            let mut wet = StereoSample::ZERO;
+            for slot in self.parts.iter_mut() {
+                let v = match slot.engine {
+                    EngineKind::Model => slot.voice.next_sample(),
+                    EngineKind::Sample => slot.sample.next_sample(),
+                };
+                if v == 0.0 {
+                    continue;
+                }
+                let g = v * slot.params.level;
+                let panned = StereoSample::from_mono_panned(g, slot.params.pan * 2.0 - 1.0);
+                dry.left += panned.left;
+                dry.right += panned.right;
+                let w = StereoSample::from_mono_panned(
+                    g * slot.params.send,
+                    slot.params.pan * 2.0 - 1.0,
+                );
+                wet.left += w.left;
+                wet.right += w.right;
+            }
+            send[i] = wet;
+            *s = dry;
+        }
+    }
+
+    /// Render a block, firing sequencer steps at their exact sample offset.
+    /// `out` is overwritten with dry mix + post-FX send return.
+    pub fn process_block(&mut self, out: &mut [StereoSample]) {
+        let mut send = std::mem::take(&mut self.send_buf);
+        send.clear();
+        send.resize(out.len(), StereoSample::ZERO);
+
+        let mut done = 0usize;
+        while done < out.len() {
+            let remaining = out.len() - done;
+            let seg = self
+                .seq
+                .next_event_in(remaining)
+                .unwrap_or(remaining)
+                .min(remaining);
+            self.render_segment(&mut out[done..done + seg], &mut send[done..done + seg]);
+            done += seg;
+            if let Some(fires) = self.seq.advance(seg) {
+                for i in 0..fires.count {
+                    let (part, vel) = fires.hits[i];
+                    self.trigger(Part::from_index(part).unwrap(), vel);
+                }
+            }
+        }
+
+        self.send_fx.process_block(&mut send[..out.len()]);
+        for (o, w) in out.iter_mut().zip(send.iter()) {
+            o.left += w.left;
+            o.right += w.right;
+            o.left = rinsynth_dsp::embedded::soft_clip(o.left * self.drive);
+            o.right = rinsynth_dsp::embedded::soft_clip(o.right * self.drive);
+        }
+        self.send_buf = send;
+    }
+}

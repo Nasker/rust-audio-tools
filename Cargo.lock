@@ -666,6 +666,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rinsynth-drum"
+version = "0.1.0"
+dependencies = [
+ "rinsynth-dsp",
+ "rinsynth-model",
+]
+
+[[package]]
 name = "rinsynth-dsp"
 version = "0.1.0"
 dependencies = [

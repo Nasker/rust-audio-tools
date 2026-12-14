@@ -5,4 +5,5 @@ members = [
     "crates/rinsynth-dsp",
     "crates/rinsynth-fw",
     "crates/rinsynth-fm",
+    "crates/rinsynth-drum",
 ]

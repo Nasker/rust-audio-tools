@@ -57,6 +57,14 @@ pub struct WebApp {
     /// (≤64 KB) and returns (HTTP status, JSON body) — e.g. a DX7 sysex
     /// bulk-dump parser. `None` → POST /syx answers 404.
     pub syx_handler: Option<fn(&[u8]) -> (u16, String)>,
+    /// Optional `POST /sample` body handler for drum/sampler firmwares.
+    /// Receives the full URI (query carries e.g. `?part=5`) + the body
+    /// (≤256 KB — raw PCM shots, not a general sampler). `None` → 404.
+    pub sample_handler: Option<fn(&str, &[u8]) -> (u16, String)>,
+    /// Optional `GET /grid` handler returning the app's step-grid JSON
+    /// (sequencer state mirror for the drum firmware's web editor).
+    /// `None` → 404.
+    pub grid_handler: Option<fn() -> String>,
 }
 
 pub fn init_app(app: &'static WebApp) {
@@ -755,23 +763,31 @@ pub fn set_preset_detail(index: usize, json: String) {
     }
 }
 
-/// POST /syx — stream a small binary body (DX7 sysex bulk dump) into a
-/// heap Vec and hand it to the app's `syx_handler`, which returns
-/// (status, JSON body). Capped at 64 KB — the httpd task is off the audio
-/// path, so the alloc is safe, but a .syx is 4104 B and bigger uploads are
-/// rejected outright. Runs in the httpd task like `ota_post`.
+/// POST /syx and POST /sample — stream a small binary body into a heap Vec
+/// and hand it to the app's handler, which returns (status, JSON body).
+/// /syx caps at 64 KB (bulk dumps); /sample at 256 KB (percussive shots,
+/// not a general sampler). Runs in the httpd task like `ota_post`.
 const SYX_MAX_BYTES: usize = 64 * 1024;
+const SAMPLE_MAX_BYTES: usize = 256 * 1024;
 
-unsafe extern "C" fn syx_post(req: *mut httpd_req_t) -> esp_err_t {
-    let Some(handler) = app().and_then(|a| a.syx_handler) else {
-        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_404_NOT_FOUND, c"no syx handler".as_ptr());
+unsafe extern "C" fn bin_post(req: *mut httpd_req_t) -> esp_err_t {
+    let uri = CStr::from_ptr((*req).uri.as_ptr()).to_str().unwrap_or("");
+    let is_sample = uri.starts_with("/sample");
+    let max = if is_sample { SAMPLE_MAX_BYTES } else { SYX_MAX_BYTES };
+    let have = if is_sample {
+        app().and_then(|a| a.sample_handler).is_some()
+    } else {
+        app().and_then(|a| a.syx_handler).is_some()
+    };
+    if !have {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_404_NOT_FOUND, c"no handler".as_ptr());
         return ESP_FAIL;
     };
-    if (*req).content_len > SYX_MAX_BYTES {
-        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"syx too large".as_ptr());
+    if (*req).content_len > max {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"body too large".as_ptr());
         return ESP_FAIL;
     }
-    let mut body = Vec::with_capacity((*req).content_len.min(SYX_MAX_BYTES));
+    let mut body = Vec::with_capacity((*req).content_len.min(max));
     let mut buf = [0u8; 4096];
     loop {
         let n = httpd_req_recv(req, buf.as_mut_ptr().cast(), buf.len());
@@ -782,12 +798,16 @@ unsafe extern "C" fn syx_post(req: *mut httpd_req_t) -> esp_err_t {
             break; // 0 = body complete, <0 = socket error
         }
         body.extend_from_slice(&buf[..n as usize]);
-        if body.len() > SYX_MAX_BYTES {
-            httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"syx too large".as_ptr());
+        if body.len() > max {
+            httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"body too large".as_ptr());
             return ESP_FAIL;
         }
     }
-    let (status, json) = handler(&body);
+    let (status, json) = if is_sample {
+        app().and_then(|a| a.sample_handler).unwrap()(uri, &body)
+    } else {
+        app().and_then(|a| a.syx_handler).unwrap()(&body)
+    };
     let status_str = match status {
         200 => c"200 OK",
         400 => c"400 Bad Request",
@@ -796,6 +816,17 @@ unsafe extern "C" fn syx_post(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_set_status(req, status_str.as_ptr());
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, json.as_ptr() as *const _, json.len() as isize)
+}
+
+/// `GET /grid` — app-provided step-grid JSON (drum sequencer mirror).
+unsafe extern "C" fn grid_get(req: *mut httpd_req_t) -> esp_err_t {
+    let Some(handler) = app().and_then(|a| a.grid_handler) else {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_404_NOT_FOUND, c"no grid handler".as_ptr());
+        return ESP_FAIL;
+    };
+    let body = handler();
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
 /// Start the SoftAP (+ optional STA) + Captive DNS + HTTP/WS server on Core 0.
@@ -950,7 +981,19 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             httpd_uri_t {
                 uri: c"/syx".as_ptr(),
                 method: http_method_HTTP_POST,
-                handler: Some(syx_post),
+                handler: Some(bin_post),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/sample".as_ptr(),
+                method: http_method_HTTP_POST,
+                handler: Some(bin_post),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/grid".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(grid_get),
                 ..Default::default()
             },
             httpd_uri_t {

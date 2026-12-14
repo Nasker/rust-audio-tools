@@ -28,6 +28,21 @@ static PENDING_PROG: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// `u32::MAX` means no new clock update since last audio-task poll.
 static PENDING_CLOCK_BPM: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// Realtime MIDI bytes (0xF8 clock / 0xFA start / 0xFB continue / 0xFC stop)
+/// for apps that run a sequencer. Pushed by input adapters alongside the
+/// BPM estimator; sibling synths never drain it — dead-cheap to leave on.
+static RT_QUEUE: Queue<u8, 64> = Queue::new(0);
+
+pub fn push_rt_byte(b: u8) {
+    RT_QUEUE.push(b);
+}
+
+pub type RtReceiver = Consumer<'static, u8, 64>;
+
+pub fn rt_receiver() -> Option<RtReceiver> {
+    RT_QUEUE.take_consumer()
+}
+
 pub type EventReceiver = Consumer<'static, SynthEvent, EVENT_RING_CAP>;
 
 pub fn event_receiver() -> Option<EventReceiver> {
