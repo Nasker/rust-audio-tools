@@ -14,7 +14,8 @@ pub mod presets;
 pub mod syx;
 
 pub use dx7::{
-    dx7_param_from_fm, factory_bank_dx7, Dx7Engine, Dx7Op, Dx7Param, Dx7Voice, DX7_ALGORITHMS,
+    dx7_param_from_fm, dx7_ratio_index, factory_bank_dx7, Dx7Engine, Dx7Op, Dx7Param, Dx7Voice,
+    DX7_ALGORITHMS,
 };
 pub use engine::{FmEngine, FmParam};
 pub use presets::{factory_bank, FmPreset, OpParams};

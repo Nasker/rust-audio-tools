@@ -34,6 +34,9 @@ static RENDER_AVG_US: AtomicU32 = AtomicU32::new(0);
 static RENDER_WORST_US: AtomicU32 = AtomicU32::new(0);
 static RENDER_LATES: AtomicU32 = AtomicU32::new(0);
 static RENDER_CAP: AtomicU32 = AtomicU32::new(0);
+/// Set by the shared web stack once the HTTP/WS server is registered and
+/// ready to serve the UI; read by physical UIs for the WEB status glyph.
+static WEB_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn active_voices() -> usize {
     ACTIVE_VOICES.load(Ordering::Relaxed)
@@ -93,4 +96,10 @@ pub fn render_stats() -> (u32, u32, u32, u32) {
 }
 pub fn set_current_preset_index(idx: usize) {
     CURRENT_PRESET_IDX.store(idx, Ordering::Relaxed);
+}
+pub fn web_ready() -> bool {
+    WEB_READY.load(Ordering::Relaxed)
+}
+pub fn set_web_ready(ready: bool) {
+    WEB_READY.store(ready, Ordering::Relaxed);
 }

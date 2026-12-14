@@ -434,6 +434,24 @@ unsafe extern "C" fn preset_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+/// `GET /patch` — the currently selected preset's detail JSON without the
+/// `/preset?i=` program-change side effect. Lets a browser mirror edits made
+/// from the physical UI or another client.
+unsafe extern "C" fn patch_get(req: *mut httpd_req_t) -> esp_err_t {
+    let idx = control::current_preset_index();
+    let body = if idx == usize::MAX {
+        "{}".to_string()
+    } else {
+        PRESET_DETAILS_JSON
+            .lock()
+            .ok()
+            .and_then(|g| g.get(idx).cloned())
+            .unwrap_or_else(|| "{}".to_string())
+    };
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
+}
+
 unsafe extern "C" fn wifi_get(req: *mut httpd_req_t) -> esp_err_t {
     let uri = CStr::from_ptr((*req).uri.as_ptr()).to_str().unwrap_or("");
     if let Some((_, q)) = uri.split_once('?') {
@@ -541,8 +559,9 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         esp_idf_sys::esp_reset_reason_t_ESP_RST_CPU_LOCKUP => "CPU_LOCKUP",
         _ => "UNKNOWN",
     };
+    let pr = control::current_preset_index();
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\"}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{}}}",
         avg,
         worst,
         lates,
@@ -551,7 +570,8 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         rinsynth_fw::audio::BLOCK_US,
         esp_idf_sys::esp_timer_get_time() / 1_000_000,
         rst,
-        rst_s
+        rst_s,
+        if pr == usize::MAX { -1i64 } else { pr as i64 }
     );
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
@@ -719,6 +739,19 @@ pub fn init_presets_json(list_json: String, details: Vec<String>) {
     }
     if let Ok(mut g) = PRESET_DETAILS_JSON.lock() {
         *g = details;
+    }
+}
+
+/// Overwrite one entry of the preset-detail catalog. The FM firmware's
+/// audio task calls this after live param edits so `/patch` reflects the
+/// engine's *current* voice (edited values) rather than the stored bank
+/// version — re-selecting the preset republishes the bank detail anyway.
+/// Out-of-range indices are ignored.
+pub fn set_preset_detail(index: usize, json: String) {
+    if let Ok(mut g) = PRESET_DETAILS_JSON.lock() {
+        if let Some(slot) = g.get_mut(index) {
+            *slot = json;
+        }
     }
 }
 
@@ -891,6 +924,12 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 ..Default::default()
             },
             httpd_uri_t {
+                uri: c"/patch".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(patch_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
                 uri: c"/wifi".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(wifi_get),
@@ -973,6 +1012,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             httpd_err_code_t_HTTPD_404_NOT_FOUND,
             Some(captive_404),
         );
+        control::set_web_ready(true);
     }
 
     info!("web: SoftAP '{}' + Captive Portal ready at http://192.168.71.1", app().map(|a| a.ap_ssid).unwrap_or("?"));

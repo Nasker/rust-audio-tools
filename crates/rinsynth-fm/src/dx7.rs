@@ -302,6 +302,27 @@ impl Default for Dx7Op {
     }
 }
 
+/// DX7 coarse+fine → nearest index into `engine::RATIOS`.
+/// coarse 0 → 0.5; otherwise coarse × (1 + fine/100). Shared by the OLED,
+/// web preset JSON, and the audio task's OLED-row mirror.
+pub fn dx7_ratio_index(op: &Dx7Op) -> u8 {
+    let ratio = if op.coarse == 0 {
+        0.5
+    } else {
+        op.coarse as f32 * (1.0 + 0.01 * op.fine as f32)
+    };
+    let mut best = 0u8;
+    let mut best_err = f32::MAX;
+    for (i, r) in RATIOS.iter().enumerate() {
+        let d = (r - ratio).abs();
+        if d < best_err {
+            best_err = d;
+            best = i as u8;
+        }
+    }
+    best
+}
+
 /// A complete DX7 voice (patch). `ops[0]` = DX7 OP6 (sysex order).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dx7Voice {
@@ -1699,6 +1720,12 @@ impl Dx7Engine {
     }
     pub fn bpm(&self) -> f32 {
         self.bpm
+    }
+    pub fn chorus_on(&self) -> bool {
+        self.chorus_on
+    }
+    pub fn delay_on(&self) -> bool {
+        self.delay_on
     }
     pub fn set_voice_cap(&mut self, n: usize) {
         self.cap = n.clamp(1, self.voices.len());
