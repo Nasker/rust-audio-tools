@@ -50,6 +50,7 @@
 //! index 0 corresponds to DX7 OP6 (the first 17-byte op block in packed
 //! sysex data).
 
+use crate::engine::{FmParam, RATIOS};
 use rinsynth_dsp::embedded::soft_clip;
 use rinsynth_dsp::{Chorus, Delay, Effect};
 use rinsynth_model::event::{SynthEvent, SynthEventKind};
@@ -318,6 +319,14 @@ pub struct Dx7Voice {
     /// (used by `syx::fm_preset_to_dx7` to keep legacy presets on their
     /// original routings).
     pub custom_flags: Option<[u8; 6]>,
+    /// Display category for preset browsers ("DX7" for sysex voices; the
+    /// source `FmPreset`'s category for converted legacy presets). Not a
+    /// DX7 parameter — metadata carried alongside the patch.
+    pub category: &'static str,
+    /// For voices converted from a legacy `FmPreset`: the original 4-op
+    /// algorithm index (0..7), so UIs can still show the legacy routing
+    /// names. `None` for real DX7 voices.
+    pub legacy_alg: Option<u8>,
     /// Engine-side output gain, 0..1 (not a DX7 param).
     pub master_volume: f32,
 }
@@ -349,6 +358,8 @@ impl Dx7Voice {
             name: *b"INIT VOICE",
             op_switch: 0x3f,
             custom_flags: None,
+            category: "DX7",
+            legacy_alg: None,
             master_volume: 0.7,
         }
     }
@@ -1058,6 +1069,21 @@ pub enum Dx7Param {
     OpLevel(u8),    // internal op index 0..5, value 0..99
     OpRateScale(u8),// internal op index, 0..7
     OpDetune(u8),   // internal op index, 0..14
+    /// Envelope segment rates, normalized 0..1 → DX7 rate 0..99
+    /// (legacy-UI slider semantics: higher = faster). Applied to the
+    /// live patch — sounding voices keep their cached envelopes.
+    OpAttack(u8),   // internal op index → rates[0]
+    OpDecay(u8),    // internal op index → rates[1]
+    OpSustain(u8),  // internal op index → levels[1] AND levels[2]
+    OpRelease(u8),  // internal op index → rates[3]
+    /// Index 0..15 into `engine::RATIOS` (same wire value as
+    /// `FmParam::OpRatio`); resolved to DX7 coarse/fine via the same
+    /// rule as `syx::fm_preset_to_dx7`.
+    OpRatio(u8),
+    /// Per-op enable: v >= 0.5 sets `op_switch` bit i, else clears it.
+    /// (The 4-op engine has no OpMute — it fakes mutes via OpLevel 0;
+    /// the DX7 hardware switch is native.)
+    OpMute(u8),
     LfoSpeed,       // 0..99
     LfoDelay,       // 0..99
     LfoPmd,         // 0..99
@@ -1380,13 +1406,49 @@ impl Dx7Engine {
     pub fn set_param(&mut self, param: Dx7Param, v: f32) {
         let p = &mut self.patch;
         match param {
-            Dx7Param::Algorithm => p.algorithm = (v.clamp(0.0, 31.0)) as u8,
+            Dx7Param::Algorithm => {
+                p.algorithm = (v.clamp(0.0, 31.0)) as u8;
+                // Choosing a DX7 algorithm retires the legacy routing
+                // override, or the edit would silently do nothing.
+                p.custom_flags = None;
+            }
             Dx7Param::Feedback => p.feedback = (v.clamp(0.0, 7.0)) as u8,
             Dx7Param::OpLevel(i) => p.ops[(i as usize).min(5)].out_level = v.clamp(0.0, 99.0) as u8,
             Dx7Param::OpRateScale(i) => {
                 p.ops[(i as usize).min(5)].rate_scale = v.clamp(0.0, 7.0) as u8
             }
             Dx7Param::OpDetune(i) => p.ops[(i as usize).min(5)].detune = v.clamp(0.0, 14.0) as u8,
+            Dx7Param::OpAttack(i) => {
+                p.ops[(i as usize).min(5)].rates[0] = (v.clamp(0.0, 1.0) * 99.0).round() as u8
+            }
+            Dx7Param::OpDecay(i) => {
+                p.ops[(i as usize).min(5)].rates[1] = (v.clamp(0.0, 1.0) * 99.0).round() as u8
+            }
+            Dx7Param::OpSustain(i) => {
+                let l = (v.clamp(0.0, 1.0) * 99.0).round() as u8;
+                let o = &mut p.ops[(i as usize).min(5)];
+                o.levels[1] = l;
+                o.levels[2] = l;
+            }
+            Dx7Param::OpRelease(i) => {
+                p.ops[(i as usize).min(5)].rates[3] = (v.clamp(0.0, 1.0) * 99.0).round() as u8
+            }
+            Dx7Param::OpRatio(i) => {
+                let (coarse, fine) =
+                    crate::syx::ratio_to_coarse_fine(RATIOS[(v as usize).min(15)]);
+                let o = &mut p.ops[(i as usize).min(5)];
+                o.coarse = coarse;
+                o.fine = fine;
+                o.mode = 0; // ratio mode — a "fixed" op keeps its frequency
+            }
+            Dx7Param::OpMute(i) => {
+                let i = (i as usize).min(5);
+                if v >= 0.5 {
+                    p.op_switch |= 1 << i;
+                } else {
+                    p.op_switch &= !(1 << i);
+                }
+            }
             Dx7Param::LfoSpeed => {
                 p.lfo_speed = v.clamp(0.0, 99.0) as u8;
                 self.lfo.reset(p.lfo_speed, p.lfo_delay, p.lfo_wave, p.lfo_key_sync);
@@ -1462,6 +1524,58 @@ impl Dx7Engine {
         v.pitchenv.keydown(false);
         Some(note)
     }
+}
+
+/// The legacy 4-op factory bank converted to DX7 voices. Each preset keeps
+/// its original routing via `custom_flags` and its legacy algorithm index
+/// via `legacy_alg`; categories carry over from `FmPreset`.
+pub fn factory_bank_dx7() -> Vec<Dx7Voice> {
+    crate::presets::factory_bank()
+        .iter()
+        .map(crate::syx::fm_preset_to_dx7)
+        .collect()
+}
+
+/// Translate a firmware/UI wire param (`FmParam`, as carried by
+/// `FmCommand`) into the equivalent `Dx7Param`.
+///
+/// Op index rule: firmware per-op params are addressed by 0-based `i`
+/// (the web/OLED "OP n" control sends i = n-1), and web "OP n" means DX7
+/// OP n — DX7 OP n is internal index 6-n, so `FmParam::OpX(i)` →
+/// `Dx7Param::OpX(5-i)` (i clamped to 0..5).
+///
+/// `v` is currently unused: the wire value passes through unchanged for
+/// every mappable param EXCEPT `Feedback` — the wire is 0..1 while
+/// `Dx7Param::Feedback` takes DX7 units 0..7, so the CALLER must scale
+/// `v * 7.0` when the returned param is `Dx7Param::Feedback`. (Scaling
+/// here is impossible — this function returns only the param; scaling in
+/// the setter would change `Dx7Param`'s native DX7-unit contract.)
+///
+/// Returns `None` for params with no DX7 equivalent (none today — every
+/// `FmParam` maps).
+pub fn dx7_param_from_fm(p: FmParam, _v: f32) -> Option<Dx7Param> {
+    let op = |i: u8| 5 - i.min(5);
+    Some(match p {
+        FmParam::Algorithm => Dx7Param::Algorithm,
+        FmParam::Feedback => Dx7Param::Feedback,
+        FmParam::OpRatio(i) => Dx7Param::OpRatio(op(i)),
+        FmParam::OpLevel(i) => Dx7Param::OpLevel(op(i)),
+        FmParam::OpAttack(i) => Dx7Param::OpAttack(op(i)),
+        FmParam::OpDecay(i) => Dx7Param::OpDecay(op(i)),
+        FmParam::OpSustain(i) => Dx7Param::OpSustain(op(i)),
+        FmParam::OpRelease(i) => Dx7Param::OpRelease(op(i)),
+        FmParam::MasterVolume => Dx7Param::MasterVolume,
+        FmParam::VoiceCap => Dx7Param::VoiceCap,
+        FmParam::Bpm => Dx7Param::Bpm,
+        FmParam::ChorusOn => Dx7Param::ChorusOn,
+        FmParam::ChorusRate => Dx7Param::ChorusRate,
+        FmParam::ChorusDepth => Dx7Param::ChorusDepth,
+        FmParam::ChorusMix => Dx7Param::ChorusMix,
+        FmParam::DelayOn => Dx7Param::DelayOn,
+        FmParam::DelayTime => Dx7Param::DelayTime,
+        FmParam::DelayFeedback => Dx7Param::DelayFeedback,
+        FmParam::DelayMix => Dx7Param::DelayMix,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1625,6 +1739,81 @@ mod tests {
             assert!(peak > 0.005, "preset {} went silent", p.name);
             assert!(peak < 2.0, "preset {} clipped: {peak}", p.name);
         }
+    }
+
+    #[test]
+    fn dx7_param_from_fm_maps_every_fmparam() {
+        use crate::engine::FmParam as F;
+        // Op index rule: web "OP n" sends i = n-1 → DX7 internal 6-n.
+        // OP1 (i=0) → internal 5; OP6 (i=5) → internal 0.
+        assert!(matches!(
+            dx7_param_from_fm(F::OpLevel(0), 0.5),
+            Some(Dx7Param::OpLevel(5))
+        ));
+        assert!(matches!(
+            dx7_param_from_fm(F::OpRatio(3), 2.0),
+            Some(Dx7Param::OpRatio(2))
+        ));
+        assert!(matches!(
+            dx7_param_from_fm(F::OpAttack(5), 0.5),
+            Some(Dx7Param::OpAttack(0))
+        ));
+        let all = [
+            F::Algorithm, F::Feedback, F::OpRatio(0), F::OpLevel(0),
+            F::OpAttack(0), F::OpDecay(0), F::OpSustain(0), F::OpRelease(0),
+            F::MasterVolume, F::VoiceCap, F::Bpm, F::ChorusOn, F::ChorusRate,
+            F::ChorusDepth, F::ChorusMix, F::DelayOn, F::DelayTime,
+            F::DelayFeedback, F::DelayMix,
+        ];
+        for p in all {
+            assert!(dx7_param_from_fm(p, 0.5).is_some(), "{p:?} unmapped");
+        }
+    }
+
+    #[test]
+    fn dx7_param_setters_touch_the_live_patch() {
+        let mut e = Dx7Engine::new(2, 44100);
+        e.apply_voice(&Dx7Voice::init_patch());
+        e.set_param(Dx7Param::OpAttack(5), 0.5);
+        assert_eq!(e.patch.ops[5].rates[0], 50);
+        e.set_param(Dx7Param::OpDecay(5), 1.0);
+        assert_eq!(e.patch.ops[5].rates[1], 99);
+        e.set_param(Dx7Param::OpRelease(5), 0.0);
+        assert_eq!(e.patch.ops[5].rates[3], 0);
+        e.set_param(Dx7Param::OpSustain(5), 0.4);
+        assert_eq!(e.patch.ops[5].levels[1], 40);
+        assert_eq!(e.patch.ops[5].levels[2], 40);
+        // OpRatio v = index into RATIOS: 9 → 6.0 → (coarse 6, fine 0).
+        e.set_param(Dx7Param::OpRatio(5), 9.0);
+        assert_eq!((e.patch.ops[5].coarse, e.patch.ops[5].fine), (6, 0));
+        e.set_param(Dx7Param::OpRatio(5), 0.0); // 0.5 → coarse 0
+        assert_eq!(e.patch.ops[5].coarse, 0);
+        // OpMute flips the op_switch bit.
+        e.set_param(Dx7Param::OpMute(5), 0.0);
+        assert_eq!(e.patch.op_switch & (1 << 5), 0);
+        e.set_param(Dx7Param::OpMute(5), 1.0);
+        assert_eq!(e.patch.op_switch & (1 << 5), 1 << 5);
+        // Algorithm selection retires a legacy routing override.
+        let mut v = Dx7Voice::init_patch();
+        v.custom_flags = Some(crate::syx::LEGACY_ALG_FLAGS[2]);
+        v.legacy_alg = Some(2);
+        e.apply_voice(&v);
+        assert!(e.patch.custom_flags.is_some());
+        e.set_param(Dx7Param::Algorithm, 4.0);
+        assert_eq!(e.patch.algorithm, 4);
+        assert!(e.patch.custom_flags.is_none());
+    }
+
+    #[test]
+    fn factory_bank_dx7_preserves_metadata() {
+        let bank = factory_bank_dx7();
+        assert_eq!(bank.len(), factory_bank().len());
+        for v in &bank {
+            assert!(v.custom_flags.is_some());
+            assert!(v.legacy_alg.is_some());
+            assert_ne!(v.category, "DX7");
+        }
+        assert_eq!(bank[0].category, "Keys");
     }
 
     #[test]

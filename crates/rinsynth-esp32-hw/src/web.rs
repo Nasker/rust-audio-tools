@@ -33,8 +33,10 @@ const AP_IP: [u8; 4] = [192, 168, 71, 1];
 static HTTPD_HANDLE: AtomicUsize = AtomicUsize::new(0);
 /// Must match `max_open_sockets` in the httpd config below.
 const MAX_HTTPD_SESSIONS: usize = 12;
-static PRESETS_LIST_JSON: OnceLock<String> = OnceLock::new();
-static PRESET_DETAILS_JSON: OnceLock<Vec<String>> = OnceLock::new();
+/// Preset catalog JSON — Mutex (not OnceLock) so an app can rebuild the
+/// catalog at runtime, e.g. after a `.syx` upload appends voices.
+static PRESETS_LIST_JSON: Mutex<String> = Mutex::new(String::new());
+static PRESET_DETAILS_JSON: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static WIFI: Mutex<Option<EspWifi<'static>>> = Mutex::new(None);
 static SAVED_SSID: Mutex<String> = Mutex::new(String::new());
 static APP: OnceLock<&'static WebApp> = OnceLock::new();
@@ -51,6 +53,10 @@ pub struct WebApp {
     /// Handles one `;`-separated query segment the shared stack doesn't own
     /// (app param keys like "o1w", "mslot"). Return true if consumed.
     pub handle_cmd: fn(&str) -> bool,
+    /// Optional `POST /syx` body handler. Receives the whole request body
+    /// (≤64 KB) and returns (HTTP status, JSON body) — e.g. a DX7 sysex
+    /// bulk-dump parser. `None` → POST /syx answers 404.
+    pub syx_handler: Option<fn(&[u8]) -> (u16, String)>,
 }
 
 pub fn init_app(app: &'static WebApp) {
@@ -403,7 +409,10 @@ unsafe extern "C" fn captive_404(req: *mut httpd_req_t, _err: httpd_err_code_t) 
 }
 
 unsafe extern "C" fn presets_get(req: *mut httpd_req_t) -> esp_err_t {
-    let body = PRESETS_LIST_JSON.get().map(|s| s.as_str()).unwrap_or("[]");
+    let body = PRESETS_LIST_JSON
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "[]".to_string());
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
@@ -417,10 +426,10 @@ unsafe extern "C" fn preset_get(req: *mut httpd_req_t) -> esp_err_t {
         .unwrap_or(0);
     control::set_program_change(idx as u8);
     let body = PRESET_DETAILS_JSON
-        .get()
-        .and_then(|v| v.get(idx))
-        .map(|s| s.as_str())
-        .unwrap_or("{}");
+        .lock()
+        .ok()
+        .and_then(|g| g.get(idx).cloned())
+        .unwrap_or_else(|| "{}".to_string());
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
@@ -679,7 +688,11 @@ unsafe extern "C" fn ws_get(req: *mut httpd_req_t) -> esp_err_t {
                 } else if let Some(rest) = msg.strip_prefix("preset:") {
                     let idx = rest.trim().parse::<usize>().unwrap_or(0);
                     control::set_program_change(idx as u8);
-                    if let Some(body) = PRESET_DETAILS_JSON.get().and_then(|v| v.get(idx)) {
+                    if let Some(body) = PRESET_DETAILS_JSON
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.get(idx).cloned())
+                    {
                         let mut out: httpd_ws_frame_t = core::mem::zeroed();
                         out.final_ = true;
                         out.type_ = httpd_ws_type_t_HTTPD_WS_TYPE_TEXT;
@@ -698,9 +711,58 @@ unsafe extern "C" fn ws_get(req: *mut httpd_req_t) -> esp_err_t {
 }
 
 /// Pre-built preset directory & per-preset UI JSON handed over by the app.
+/// Re-callable: the FM firmware rebuilds the catalog when a `.syx` upload
+/// appends voices to the bank.
 pub fn init_presets_json(list_json: String, details: Vec<String>) {
-    let _ = PRESETS_LIST_JSON.set(list_json);
-    let _ = PRESET_DETAILS_JSON.set(details);
+    if let Ok(mut g) = PRESETS_LIST_JSON.lock() {
+        *g = list_json;
+    }
+    if let Ok(mut g) = PRESET_DETAILS_JSON.lock() {
+        *g = details;
+    }
+}
+
+/// POST /syx — stream a small binary body (DX7 sysex bulk dump) into a
+/// heap Vec and hand it to the app's `syx_handler`, which returns
+/// (status, JSON body). Capped at 64 KB — the httpd task is off the audio
+/// path, so the alloc is safe, but a .syx is 4104 B and bigger uploads are
+/// rejected outright. Runs in the httpd task like `ota_post`.
+const SYX_MAX_BYTES: usize = 64 * 1024;
+
+unsafe extern "C" fn syx_post(req: *mut httpd_req_t) -> esp_err_t {
+    let Some(handler) = app().and_then(|a| a.syx_handler) else {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_404_NOT_FOUND, c"no syx handler".as_ptr());
+        return ESP_FAIL;
+    };
+    if (*req).content_len > SYX_MAX_BYTES {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"syx too large".as_ptr());
+        return ESP_FAIL;
+    }
+    let mut body = Vec::with_capacity((*req).content_len.min(SYX_MAX_BYTES));
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = httpd_req_recv(req, buf.as_mut_ptr().cast(), buf.len());
+        if n == HTTPD_SOCK_ERR_TIMEOUT as i32 {
+            continue; // slow client — keep reading
+        }
+        if n <= 0 {
+            break; // 0 = body complete, <0 = socket error
+        }
+        body.extend_from_slice(&buf[..n as usize]);
+        if body.len() > SYX_MAX_BYTES {
+            httpd_resp_send_err(req, httpd_err_code_t_HTTPD_400_BAD_REQUEST, c"syx too large".as_ptr());
+            return ESP_FAIL;
+        }
+    }
+    let (status, json) = handler(&body);
+    let status_str = match status {
+        200 => c"200 OK",
+        400 => c"400 Bad Request",
+        _ => c"500 Internal Server Error",
+    };
+    httpd_resp_set_status(req, status_str.as_ptr());
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, json.as_ptr() as *const _, json.len() as isize)
 }
 
 /// Start the SoftAP (+ optional STA) + Captive DNS + HTTP/WS server on Core 0.
@@ -844,6 +906,12 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/ota".as_ptr(),
                 method: http_method_HTTP_POST,
                 handler: Some(ota_post),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/syx".as_ptr(),
+                method: http_method_HTTP_POST,
+                handler: Some(syx_post),
                 ..Default::default()
             },
             httpd_uri_t {

@@ -161,7 +161,8 @@ fn rate_from_secs(s: f32, span: f32) -> u8 {
 
 /// Our ratio → DX7 (coarse, fine). 0.5→(0,0); integer n→(n,0);
 /// X.5→(X,50); others → nearest integer coarse + residual fine.
-fn ratio_to_coarse_fine(ratio: f32) -> (u8, u8) {
+/// `pub(crate)` — `dx7.rs`'s `Dx7Param::OpRatio` setter reuses the rule.
+pub(crate) fn ratio_to_coarse_fine(ratio: f32) -> (u8, u8) {
     if ratio <= 0.75 {
         return (0, 0);
     }
@@ -226,6 +227,8 @@ pub fn fm_preset_to_dx7(p: &FmPreset) -> Dx7Voice {
     v.ops[5].out_level = 0;
 
     v.custom_flags = Some(LEGACY_ALG_FLAGS[(p.algorithm as usize).min(7)]);
+    v.legacy_alg = Some(p.algorithm.min(7)); // for UIs that name legacy routings
+    v.category = p.category;
     v.algorithm = 0; // ignored while custom_flags is Some
     v.feedback = (p.feedback.clamp(0.0, 1.0) * 7.0).round() as u8;
     v.op_switch = 0x0f; // internal ops 0..3 on, 4,5 off
