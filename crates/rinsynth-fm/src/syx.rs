@@ -29,14 +29,17 @@ pub enum SyxError {
 ///       `data` to tolerate leading junk; checksum verified.
 ///   (b) raw 128-byte single voices (no header).
 pub fn parse_syx(data: &[u8]) -> Result<Vec<Dx7Voice>, SyxError> {
-    // (a) scan for the bulk header F0 43 <any> 09 00 20
+    // (a) scan for the bulk header F0 43 <any> 09 <count-hi> <count-lo>
+    // where count is a 14-bit MIDI value MSB-first: real dumps write
+    // 20 00 (= 4096); some tools write it little-endian (00 20), so both
+    // orders are accepted — the checksum still gates bad data.
     if data.len() >= 6 {
         for i in 0..=data.len() - 6 {
             if data[i] == 0xF0
                 && data[i + 1] == 0x43
                 && data[i + 3] == 0x09
-                && data[i + 4] == 0x00
-                && data[i + 5] == 0x20
+                && ((data[i + 4] == 0x20 && data[i + 5] == 0x00)
+                    || (data[i + 4] == 0x00 && data[i + 5] == 0x20))
             {
                 if i + 4104 > data.len() {
                     return Err(SyxError::Truncated);
@@ -349,7 +352,7 @@ mod tests {
 
     #[test]
     fn parses_bulk_dump() {
-        let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x00, 0x20];
+        let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x20, 0x00];
         let mut payload = vec![0u8; 4096];
         payload[..128].copy_from_slice(&packed_voice(0));
         payload[128..256].copy_from_slice(&packed_voice(2));
@@ -370,7 +373,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_checksum() {
-        let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x00, 0x20];
+        let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x20, 0x00];
         let payload = packed_voice(0).to_vec();
         let mut full = vec![0u8; 4096];
         full[..128].copy_from_slice(&payload);

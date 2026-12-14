@@ -199,7 +199,7 @@ fn legacy_flag_rows_render_carriers() {
 #[test]
 fn end_to_end_syx_to_render() {
     // Build a bulk dump around the test patch, parse it, render a voice.
-    let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x00, 0x20];
+    let mut data = vec![0xF0, 0x43, 0x00, 0x09, 0x20, 0x00];
     let mut payload = vec![0u8; 4096];
     payload[..128].copy_from_slice(&packed_test_patch());
     let sum: u32 = payload.iter().map(|&b| b as u32).sum();
