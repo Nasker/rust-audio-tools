@@ -377,8 +377,14 @@ impl FmEngine {
             }
         };
         let v = &mut self.voices[idx];
-        *v = Voice::EMPTY;
-        v.active = true;
+        // NOTE: this frozen reference carries the same env-continuation
+        // change as the live engine (retriggering a sounding voice keeps
+        // env/phase instead of cutting to zero) — the refs guard render
+        // math, not voice-management behavior.
+        if !v.active {
+            *v = Voice::EMPTY;
+            v.active = true;
+        }
         v.note = note;
         v.vel = vel.clamp(0.0, 1.0);
         v.freq = midi_to_frequency(note);
@@ -388,12 +394,9 @@ impl FmEngine {
         let angle = (pan + 1.0) * 0.5 * core::f32::consts::FRAC_PI_2;
         v.pan_l = angle.cos();
         v.pan_r = angle.sin();
-        let freq = v.freq;
-        v.freq = freq;
         Self::retune(&self.patch, self.sr, self.bend, v);
         for op in v.ops.iter_mut() {
             op.stage = Stage::Attack;
-            op.env = 0.0;
             op.env_step = op.a_inc;
         }
     }

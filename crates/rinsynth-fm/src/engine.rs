@@ -5,6 +5,7 @@
 //! operator index 3 (the "top" op) carries the self-feedback path.
 //! Pitch bend is ±2 semitones; velocity scales the carrier mix.
 
+use rinsynth_dsp::embedded::soft_clip;
 use rinsynth_dsp::{Chorus, Delay, Effect};
 use rinsynth_model::event::{SynthEvent, SynthEventKind};
 use rinsynth_model::types::{midi_to_frequency, StereoSample};
@@ -377,8 +378,17 @@ impl FmEngine {
             }
         };
         let v = &mut self.voices[idx];
-        *v = Voice::EMPTY;
-        v.active = true;
+        // Retriggering a SOUNDING voice (same-note reuse or steal of a
+        // still-ringing slot) must not hard-cut the envelope to zero —
+        // that discontinuity is the measured retrigger click. Keep each
+        // op's env/phase (both continuous) and the op-3 feedback history
+        // (continuous with env) and retarget the envelope to Attack from
+        // its current level, DX7-keydown style. Fresh slots keep the
+        // full reset, so their envs still rise from 0.
+        if !v.active {
+            *v = Voice::EMPTY;
+            v.active = true;
+        }
         v.note = note;
         v.vel = vel.clamp(0.0, 1.0);
         v.freq = midi_to_frequency(note);
@@ -388,12 +398,9 @@ impl FmEngine {
         let angle = (pan + 1.0) * 0.5 * core::f32::consts::FRAC_PI_2;
         v.pan_l = angle.cos();
         v.pan_r = angle.sin();
-        let freq = v.freq;
-        v.freq = freq;
         Self::retune(&self.patch, self.sr, self.bend, v);
         for op in v.ops.iter_mut() {
             op.stage = Stage::Attack;
-            op.env = 0.0;
             op.env_step = op.a_inc;
         }
     }
@@ -596,6 +603,14 @@ impl FmEngine {
         }
         if self.delay_on {
             self.delay.process_block(&mut mix);
+        }
+        // Output soft clip — loud chords otherwise exceed 1.0 and
+        // hard-clip on i16 conversion. Signals under the 0.90 knee pass
+        // through bit-identical; peaks fold (same knee as the
+        // subtractive engine's output stage).
+        for s in mix.iter_mut() {
+            s.left = soft_clip(s.left);
+            s.right = soft_clip(s.right);
         }
         self.buf = mix;
     }
@@ -1125,6 +1140,78 @@ mod tests {
             assert!(
                 s.left.abs() < 1e-4 && s.right.abs() < 1e-4,
                 "sample {i} replayed old echo: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retrigger_has_no_hard_cut() {
+        // Envelope continuation: retriggering a sounding note keeps env
+        // and phase continuous, so the largest sample-to-sample step
+        // after the second note_on must stay within the first attack's
+        // own slew (×1.2). Before the fix the env cut to zero produced
+        // a discontinuity of ~the sounding level.
+        let mut e = FmEngine::new(6, 44100);
+        e.apply_preset(&factory_bank()[5]); // Warm Pad — sustaining
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let mut prev = e.next_sample_stereo();
+        let mut attack_delta = 0.0f32;
+        for _ in 0..256 {
+            let s = e.next_sample_stereo();
+            attack_delta = attack_delta
+                .max((s.left - prev.left).abs())
+                .max((s.right - prev.right).abs());
+            prev = s;
+        }
+        assert!(attack_delta > 0.0, "attack produced no slope at all");
+        // Warm Pad's attack is ~0.4 s, so the early-attack slew is far
+        // below the sounding note's own oscillator slew — the fair bound
+        // is the max step the RINGING note already makes, measured over
+        // a window long enough to cover full waveform periods. A hard
+        // cut to env=0 lands at ~full amplitude, >10x that.
+        let mut sounding_delta = 0.0f32;
+        for _ in 0..(44100 - 257 - 4096) {
+            prev = e.next_sample_stereo();
+        }
+        for _ in 0..4096 {
+            let s = e.next_sample_stereo();
+            sounding_delta = sounding_delta
+                .max((s.left - prev.left).abs())
+                .max((s.right - prev.right).abs());
+            prev = s;
+        }
+        e.receive_event(SynthEvent::note_on_midi(60, 127));
+        let mut retrigger_delta = 0.0f32;
+        for _ in 0..64 {
+            let s = e.next_sample_stereo();
+            retrigger_delta = retrigger_delta
+                .max((s.left - prev.left).abs())
+                .max((s.right - prev.right).abs());
+            prev = s;
+        }
+        assert!(
+            retrigger_delta < sounding_delta * 1.2,
+            "retrigger hard-cut: post-retrigger delta {retrigger_delta} \
+             vs sounding delta {sounding_delta} (attack delta {attack_delta})"
+        );
+    }
+
+    #[test]
+    fn chord_peaks_fold_softly() {
+        // 8-note FM Bass chord at full velocity exceeded 1.0 peak before
+        // the output soft clip — the engine now folds peaks under the
+        // ceiling instead of hard-clipping on i16 conversion.
+        let mut e = FmEngine::new(12, 44100);
+        e.apply_preset(&factory_bank()[2]); // FM Bass
+        for n in [48u8, 52, 55, 60, 64, 67, 72, 76] {
+            e.receive_event(SynthEvent::note_on_midi(n, 127));
+        }
+        for i in 0..(44100 / 20) {
+            // first 50 ms
+            let s = e.next_sample_stereo();
+            assert!(
+                s.left.abs() <= 1.0 + 1e-6 && s.right.abs() <= 1.0 + 1e-6,
+                "sample {i} exceeds ceiling: {s:?}"
             );
         }
     }
