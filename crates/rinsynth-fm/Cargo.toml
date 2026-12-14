@@ -6,3 +6,4 @@ description = "4-operator FM synthesis engine for RustInSynth firmwares — pure
 
 [dependencies]
 rinsynth-model = { path = "../rinsynth-model", default-features = false }
+rinsynth-dsp = { path = "../rinsynth-dsp" }

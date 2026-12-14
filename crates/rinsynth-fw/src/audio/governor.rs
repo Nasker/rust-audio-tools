@@ -18,6 +18,7 @@ pub enum Decision {
 /// Stateful overload/recovery policy. No clocks, locks, allocations or engine access.
 pub struct Governor {
     cap: usize,
+    max: usize,
     late_streak: u32,
     late_hist: u64,
     cool: u32,
@@ -26,26 +27,34 @@ pub struct Governor {
 
 impl Default for Governor {
     fn default() -> Self {
+        Self::new(MAX_VOICES)
+    }
+}
+
+impl Governor {
+    /// `max_voices` is this firmware's voice-pool ceiling: the adaptive cap
+    /// starts there and `observe` can never restore above it.
+    pub fn new(max_voices: usize) -> Self {
         Self {
-            cap: MAX_VOICES,
+            cap: max_voices.max(1),
+            max: max_voices.max(1),
             late_streak: 0,
             late_hist: 0,
             cool: 0,
             cool_max: 0,
         }
     }
-}
 
-impl Governor {
     pub fn cap(&self) -> usize {
         self.cap
     }
 
     /// Clamp to the user ceiling, then update the rolling overload window.
-    /// `block` is the zero-based block index, and `ceiling` is constrained to 1..=6.
+    /// `block` is the zero-based block index, and `ceiling` is constrained to
+    /// 1..=max_voices.
     /// `Shed` may repeat at cap 1 so the caller can finish shedding excess voices.
     pub fn observe(&mut self, block: u32, dt: i64, ceiling: usize) -> Decision {
-        let ceiling = ceiling.clamp(1, MAX_VOICES);
+        let ceiling = ceiling.clamp(1, self.max);
         self.cap = self.cap.min(ceiling);
         let late = dt > BLOCK_US;
         self.late_hist = (self.late_hist << 1) | late as u64;
@@ -156,5 +165,30 @@ mod tests {
             g.observe(WARMUP_BLOCKS + i, BLOCK_US + 1, 1);
         }
         assert_eq!(g.cap(), 1);
+    }
+
+    #[test]
+    fn per_firmware_pool_ceiling_binds_cap() {
+        // FM firmware pool: Governor::new(8) sits at 8 under a user ceiling
+        // of 8, and a ceiling above the pool clamps down to it.
+        let mut g = Governor::new(8);
+        assert_eq!(g.cap(), 8);
+        assert_eq!(g.observe(0, 1000, 8), Decision::Unchanged);
+        assert_eq!(g.cap(), 8);
+        g.observe(1, 1000, 10);
+        assert_eq!(g.cap(), 8);
+        g.observe(2, 1000, 3);
+        assert_eq!(g.cap(), 3);
+        // Restore never exceeds the pool max either.
+        for i in 0..344 {
+            g.observe(i + 3, 1000, 8);
+        }
+        assert_eq!(g.cap(), 4);
+        for i in 0..7 {
+            for j in 0..344 {
+                g.observe(347 + i * 344 + j, 1000, 8);
+            }
+        }
+        assert_eq!(g.cap(), 8);
     }
 }

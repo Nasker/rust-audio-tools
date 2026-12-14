@@ -678,6 +678,7 @@ dependencies = [
 name = "rinsynth-fm"
 version = "0.1.0"
 dependencies = [
+ "rinsynth-dsp",
  "rinsynth-model",
 ]
 

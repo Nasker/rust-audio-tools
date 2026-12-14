@@ -509,6 +509,23 @@ unsafe extern "C" fn ota_status_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+/// GET /stats — render telemetry for targets with no serial console.
+/// Zeros until the audio task's first monitor window publishes.
+unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
+    let (avg, worst, lates, cap) = control::render_stats();
+    let body = format!(
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{}}}",
+        avg,
+        worst,
+        lates,
+        control::active_voices(),
+        cap,
+        rinsynth_fw::audio::BLOCK_US
+    );
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
+}
+
 unsafe extern "C" fn ota_reboot_post(req: *mut httpd_req_t) -> esp_err_t {
     if crate::ota::state() != crate::ota::State::RebootPending {
         httpd_resp_send_err(
@@ -811,6 +828,12 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/ota/status".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(ota_status_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/stats".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(stats_get),
                 ..Default::default()
             },
             httpd_uri_t {

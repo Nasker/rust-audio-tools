@@ -6,6 +6,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+/// Largest voice pool any firmware exposes — the user ceiling clamps to this;
+/// each firmware's own governor still enforces its (possibly smaller) pool.
+pub const MAX_VOICE_POOL: usize = 8;
+
 /// UI-configured polyphony ceiling — the audio-loop governor reads this every
 /// block and clamps its adaptive cap to it.
 static USER_VOICE_CAP: AtomicUsize = AtomicUsize::new(5);
@@ -23,6 +27,13 @@ static SYNTH_HALF: AtomicBool = AtomicBool::new(false);
 /// Web/OLED UI tasks on Core 0 (`usize::MAX` = post-riff Init+ patch).
 static CURRENT_BPM_BITS: AtomicU32 = AtomicU32::new(0x42F0_0000); // 120.0f32
 static CURRENT_PRESET_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Last completed monitor window's render timing (µs) + cap — for the /stats
+/// endpoint on targets with no serial console. Firmwares that never publish
+/// report zeros.
+static RENDER_AVG_US: AtomicU32 = AtomicU32::new(0);
+static RENDER_WORST_US: AtomicU32 = AtomicU32::new(0);
+static RENDER_LATES: AtomicU32 = AtomicU32::new(0);
+static RENDER_CAP: AtomicU32 = AtomicU32::new(0);
 
 pub fn active_voices() -> usize {
     ACTIVE_VOICES.load(Ordering::Relaxed)
@@ -43,7 +54,7 @@ pub fn set_arp_enabled(on: bool) {
     ARP_ENABLED.store(on, Ordering::Relaxed);
 }
 pub fn user_voice_cap() -> usize {
-    USER_VOICE_CAP.load(Ordering::Relaxed).clamp(1, 6)
+    USER_VOICE_CAP.load(Ordering::Relaxed).clamp(1, MAX_VOICE_POOL)
 }
 pub fn set_user_voice_cap(n: u8) {
     USER_VOICE_CAP.store(n as usize, Ordering::Relaxed);
@@ -62,6 +73,23 @@ pub fn set_current_bpm(bpm: f32) {
 }
 pub fn current_preset_index() -> usize {
     CURRENT_PRESET_IDX.load(Ordering::Relaxed)
+}
+/// Called by the audio task once per monitor window, just before its
+/// accumulator reset — same numbers the `mon:` line prints.
+pub fn set_render_stats(avg_us: u32, worst_us: u32, lates: u32, cap: u32) {
+    RENDER_AVG_US.store(avg_us, Ordering::Relaxed);
+    RENDER_WORST_US.store(worst_us, Ordering::Relaxed);
+    RENDER_LATES.store(lates, Ordering::Relaxed);
+    RENDER_CAP.store(cap, Ordering::Relaxed);
+}
+/// (avg_us, worst_us, lates, cap)
+pub fn render_stats() -> (u32, u32, u32, u32) {
+    (
+        RENDER_AVG_US.load(Ordering::Relaxed),
+        RENDER_WORST_US.load(Ordering::Relaxed),
+        RENDER_LATES.load(Ordering::Relaxed),
+        RENDER_CAP.load(Ordering::Relaxed),
+    )
 }
 pub fn set_current_preset_index(idx: usize) {
     CURRENT_PRESET_IDX.store(idx, Ordering::Relaxed);

@@ -5,6 +5,7 @@
 //! operator index 3 (the "top" op) carries the self-feedback path.
 //! Pitch bend is ±2 semitones; velocity scales the carrier mix.
 
+use rinsynth_dsp::{Chorus, Delay, Effect};
 use rinsynth_model::event::{SynthEvent, SynthEventKind};
 use rinsynth_model::types::{midi_to_frequency, StereoSample};
 
@@ -85,8 +86,16 @@ pub enum FmParam {
     OpSustain(u8),    // 0..1
     OpRelease(u8),    // 0..1 -> seconds curve
     MasterVolume,     // 0..1
-    VoiceCap,         // 1..6
+    VoiceCap,         // 1..8
     Bpm,              // 20..300 (retained for future tempo-synced features)
+    ChorusOn,         // on = v >= 0.5
+    ChorusRate,       // Hz, 0.1..5
+    ChorusDepth,      // ms, 0..10
+    ChorusMix,        // 0..1
+    DelayOn,          // on = v >= 0.5
+    DelayTime,        // seconds, 0.02..1.5
+    DelayFeedback,    // 0..0.85 (kept under Delay's internal 0.95)
+    DelayMix,         // 0..1
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -211,6 +220,12 @@ pub struct FmEngine {
     age: u32,
     tick: u8,
     lut: &'static [f32],
+    // Global FX chain — applied after the voice mix, NOT part of presets.
+    // Their Vec delay buffers land in PSRAM (only streamed per sample).
+    chorus: Chorus,
+    delay: Delay,
+    chorus_on: bool,
+    delay_on: bool,
 }
 
 impl FmEngine {
@@ -222,6 +237,16 @@ impl FmEngine {
             }
             a
         });
+        // Engine FX defaults — mirrored by the web page and OLED rows.
+        let mut chorus = Chorus::new(sample_rate);
+        chorus.set_rate(0.8);
+        chorus.set_depth(3.0);
+        chorus.set_mix(0.35);
+        let mut delay = Delay::new(sample_rate);
+        delay.set_delay_time(0.35);
+        delay.set_feedback(0.35);
+        delay.set_mix(0.25);
+        delay.set_ping_pong(true);
         Self {
             voices: [Voice::EMPTY; VOICE_POOL],
             cap: max_voices.max(1).min(VOICE_POOL),
@@ -232,6 +257,10 @@ impl FmEngine {
             age: 0,
             tick: 0,
             lut,
+            chorus,
+            delay,
+            chorus_on: false,
+            delay_on: false,
         }
     }
 
@@ -485,6 +514,13 @@ impl FmEngine {
             mix.left += s * v.pan_l;
             mix.right += s * v.pan_r;
         }
+        // Global FX — gated so a disabled effect costs nothing.
+        if self.chorus_on {
+            mix = self.chorus.process_stereo(mix);
+        }
+        if self.delay_on {
+            mix = self.delay.process_stereo(mix);
+        }
         mix
     }
 
@@ -562,7 +598,28 @@ impl FmEngine {
             }
             FmParam::MasterVolume => p.master_volume = v.clamp(0.0, 1.0),
             FmParam::VoiceCap => self.set_voice_cap(v as usize),
-            FmParam::Bpm => self.bpm = v.clamp(20.0, 300.0),
+            FmParam::Bpm => self.set_bpm(v),
+            FmParam::ChorusOn => {
+                let on = v >= 0.5;
+                if on && !self.chorus_on {
+                    // Off→on: drop stale buffer content before it replays.
+                    self.chorus.reset();
+                }
+                self.chorus_on = on;
+            }
+            FmParam::ChorusRate => self.chorus.set_rate(v.clamp(0.1, 5.0)),
+            FmParam::ChorusDepth => self.chorus.set_depth(v.clamp(0.0, 10.0)),
+            FmParam::ChorusMix => self.chorus.set_mix(v.clamp(0.0, 1.0)),
+            FmParam::DelayOn => {
+                let on = v >= 0.5;
+                if on && !self.delay_on {
+                    self.delay.reset();
+                }
+                self.delay_on = on;
+            }
+            FmParam::DelayTime => self.delay.set_delay_time(v.clamp(0.02, 1.5)),
+            FmParam::DelayFeedback => self.delay.set_feedback(v.clamp(0.0, 0.85)),
+            FmParam::DelayMix => self.delay.set_mix(v.clamp(0.0, 1.0)),
         }
     }
 
@@ -575,6 +632,7 @@ impl FmEngine {
     }
     pub fn set_bpm(&mut self, bpm: f32) {
         self.bpm = bpm.clamp(20.0, 300.0);
+        self.delay.set_bpm(bpm); // harmless — tempo sync stays off
     }
     pub fn bpm(&self) -> f32 {
         self.bpm
@@ -762,5 +820,81 @@ mod tests {
         e.set_param(FmParam::OpLevel(0), 1.0);
         e.set_param(FmParam::Algorithm, 7.0);
         assert!(render_n(&mut e, 4410) > 0.0);
+    }
+
+    #[test]
+    fn fx_off_is_bit_identical() {
+        let bank = factory_bank();
+        let mut a = FmEngine::new(6, 44100);
+        let mut b = FmEngine::new(6, 44100);
+        a.apply_preset(&bank[0]);
+        b.apply_preset(&bank[0]);
+        b.set_param(FmParam::ChorusOn, 0.0);
+        b.set_param(FmParam::DelayOn, 0.0);
+        a.receive_event(SynthEvent::note_on_midi(60, 110));
+        b.receive_event(SynthEvent::note_on_midi(60, 110));
+        for i in 0..4096 {
+            let sa = a.next_sample_stereo();
+            let sb = b.next_sample_stereo();
+            assert_eq!(sa.left, sb.left, "sample {i} left diverged");
+            assert_eq!(sa.right, sb.right, "sample {i} right diverged");
+        }
+    }
+
+    #[test]
+    fn delay_produces_echo_tail() {
+        let mut e = FmEngine::new(1, 44100);
+        let mut p = factory_bank()[0].clone();
+        // Minimum release so the dry voice dies fast after note_off.
+        p.ops.iter_mut().for_each(|o| {
+            o.attack = 0.0;
+            o.release = 0.0;
+        });
+        e.apply_preset(&p);
+        e.set_param(FmParam::DelayOn, 1.0);
+        e.set_param(FmParam::DelayMix, 0.5);
+        e.set_param(FmParam::DelayTime, 0.05);
+        e.receive_event(SynthEvent::note_on_midi(60, 120));
+        // ~10 ms of note, then release.
+        render_n(&mut e, 441);
+        e.receive_event(SynthEvent::note_off(60));
+        // Let the dry signal die (~1 ms release = env_secs(0)), keep echoing.
+        let mut peak = 0.0f32;
+        let mut tail_peak = 0.0f32;
+        for i in 0..8820 {
+            // 0..0.2 s: first 0.05 s may still hold dry; 0.1..0.2 s is echo-only.
+            let s = e.next_sample_stereo();
+            assert!(s.left.is_finite() && s.right.is_finite(), "sample {i} NaN");
+            assert!(s.left.abs() < 2.0 && s.right.abs() < 2.0, "sample {i} clipped");
+            let m = s.left.abs().max(s.right.abs());
+            if i >= 4410 {
+                tail_peak = tail_peak.max(m);
+            }
+            peak = peak.max(m);
+        }
+        assert!(peak > 0.01, "no output at all: {peak}");
+        assert!(tail_peak > 0.0, "no echo tail after dry signal: {tail_peak}");
+    }
+
+    #[test]
+    fn fx_reenable_clears_old_echoes() {
+        let mut e = FmEngine::new(1, 44100);
+        e.apply_preset(&factory_bank()[0]);
+        e.set_param(FmParam::DelayOn, 1.0);
+        e.set_param(FmParam::DelayMix, 0.5);
+        e.set_param(FmParam::DelayTime, 0.05);
+        e.receive_event(SynthEvent::note_on_midi(60, 120));
+        render_n(&mut e, 22050); // fill the delay line
+        e.receive_event(SynthEvent::note_off(60));
+        e.set_param(FmParam::DelayOn, 0.0);
+        render_n(&mut e, 44100); // render silence with FX off
+        e.set_param(FmParam::DelayOn, 1.0); // re-enable: buffers must be clear
+        for i in 0..256 {
+            let s = e.next_sample_stereo();
+            assert!(
+                s.left.abs() < 1e-4 && s.right.abs() < 1e-4,
+                "sample {i} replayed old echo: {s:?}"
+            );
+        }
     }
 }
