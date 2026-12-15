@@ -65,6 +65,10 @@ pub struct WebApp {
     /// (sequencer state mirror for the drum firmware's web editor).
     /// `None` → 404.
     pub grid_handler: Option<fn() -> String>,
+    /// Optional `GET /dpreset` handler — named-snapshot presets. Receives the
+    /// full URI (query carries `op=save|load|del&n=name`, or bare for list)
+    /// and returns a JSON string. `None` → 404.
+    pub preset_handler: Option<fn(&str) -> String>,
 }
 
 pub fn init_app(app: &'static WebApp) {
@@ -939,6 +943,40 @@ unsafe extern "C" fn grid_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+/// `GET /dpreset` — app-provided named-snapshot preset ops (list/save/load/del).
+unsafe extern "C" fn dpreset_get(req: *mut httpd_req_t) -> esp_err_t {
+    let Some(handler) = app().and_then(|a| a.preset_handler) else {
+        httpd_resp_send_err(req, httpd_err_code_t_HTTPD_404_NOT_FOUND, c"no preset handler".as_ptr());
+        return ESP_FAIL;
+    };
+    let uri = CStr::from_ptr((*req).uri.as_ptr()).to_str().unwrap_or("");
+    let body = handler(uri);
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
+}
+
+// Shared shell assets — the web chrome every firmware page links to (same
+// visual identity; the device page only carries its tab content + theme vars).
+unsafe extern "C" fn asset_get(req: *mut httpd_req_t) -> esp_err_t {
+    let uri = CStr::from_ptr((*req).uri.as_ptr()).to_str().unwrap_or("");
+    let (mime, body): (*const u8, &[u8]) = if uri.starts_with("/shell.css") {
+        (c"text/css".as_ptr(), include_bytes!("../assets/shell.css").as_slice())
+    } else if uri.starts_with("/shell.js") {
+        (
+            c"application/javascript".as_ptr(),
+            include_bytes!("../assets/shell.js").as_slice(),
+        )
+    } else {
+        (
+            c"image/svg+xml".as_ptr(),
+            include_bytes!("../assets/logo.svg").as_slice(),
+        )
+    };
+    httpd_resp_set_type(req, mime);
+    httpd_resp_set_hdr(req, c"Cache-Control".as_ptr(), c"max-age=300".as_ptr());
+    httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
+}
+
 /// Start the SoftAP (+ optional STA) + Captive DNS + HTTP/WS server on Core 0.
 /// Mount the `storage` SPIFFS partition at `/spiffs` if the table has one —
 /// firmwares use it for payload persistence (drum sample slots). Absent or
@@ -948,7 +986,7 @@ fn mount_spiffs() {
     let conf = esp_vfs_spiffs_conf_t {
         base_path: c"/spiffs".as_ptr(),
         partition_label: label.as_ptr(),
-        max_files: 16,
+        max_files: 24,
         format_if_mount_failed: true,
     };
     unsafe {
@@ -1046,7 +1084,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             server_port: 80,
             ctrl_port: 32768,
             max_open_sockets: MAX_HTTPD_SESSIONS as u16,
-            max_uri_handlers: 20,
+            max_uri_handlers: 26,
             max_resp_headers: 8,
             backlog_conn: 5,
             lru_purge_enable: true,
@@ -1125,6 +1163,30 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/grid".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(grid_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/dpreset".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(dpreset_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/shell.css".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(asset_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/shell.js".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(asset_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/logo.svg".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(asset_get),
                 ..Default::default()
             },
             httpd_uri_t {

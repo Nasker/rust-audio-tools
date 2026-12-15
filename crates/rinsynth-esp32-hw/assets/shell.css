@@ -1,0 +1,166 @@
+/* Rust In Synth shared web shell — chrome styles.
+ * Every device page links this and defines the theme vars in :root:
+ *   --bg --panel-bg --panel-border --panel-shadow
+ *   --chrome --chrome-light --logo-red(--dark|--light) --gold(--dark|--light)
+ *   --toxic(--dark|--light|--deep) --steel-dark --steel-med --lcd-bg --lcd-ink
+ * Device tabs may add their own classes on top; the shell only owns chrome. */
+* { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+body {
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(180deg, rgba(70, 55, 38, 0.25) 0%, transparent 30%),
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.12) 0px, rgba(0, 0, 0, 0.12) 1px, transparent 1px, transparent 3px);
+  color: var(--chrome);
+  font: 12px/1.35 system-ui, -apple-system, sans-serif;
+  display: flex; flex-direction: column; align-items: center;
+  min-height: 100vh; padding: 8px 12px 16px; gap: 8px;
+  user-select: none; touch-action: manipulation;
+}
+.topbar {
+  width: 100%; max-width: 1140px; min-height: 36px;
+  background: linear-gradient(180deg, #2c241c 0%, #1c1611 100%);
+  border: 1px solid var(--panel-border); border-radius: 4px;
+  box-shadow: 2px 2px 4px var(--panel-shadow);
+  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+  padding: 14px 16px; position: relative;
+}
+.topbar .ver { font: 10px monospace; color: var(--gold-dark); justify-self: start; }
+.topbar .chrome-title { filter: drop-shadow(0 2px 3px rgba(0,0,0,0.7)); white-space: nowrap; }
+.topbar .chrome-title svg { display: block; width: min(500px, 56vw); height: auto; }
+.topbar .logo-mark { fill: var(--toxic); }
+.topbar .subtitle {
+  font-size: 9px; letter-spacing: 0.30em; color: var(--gold-dark);
+  text-transform: uppercase; justify-self: end;
+}
+@media (max-width: 740px) { .topbar .subtitle { display: none; } }
+
+.tabbar {
+  width: 100%; max-width: 1140px; display: flex; align-items: center;
+  justify-content: space-between; border-bottom: 1px solid var(--panel-border);
+  padding: 2px 4px 6px; gap: 8px; flex-wrap: wrap;
+}
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.tabs button {
+  padding: 6px 14px; border: 1px solid var(--steel-med); border-radius: 3px;
+  background: var(--steel-dark); color: var(--chrome);
+  font-size: 12px; font-weight: 700; letter-spacing: 0.08em; cursor: pointer;
+  box-shadow: 0 2px 0 rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.06);
+}
+.tabs button:hover { border-color: var(--toxic-dark); color: var(--toxic-light); }
+.tabs button.active {
+  background: var(--toxic); border-color: var(--toxic-light);
+  color: var(--toxic-ink, #0e1a17); box-shadow: inset 0 2px 4px rgba(0,0,0,0.35);
+}
+#status { font: 11px monospace; color: var(--toxic); }
+#status::before { content: "● "; }
+#status.off { color: var(--gold-light); }
+
+.page { display: none; width: 100%; max-width: 1140px; }
+.page.active { display: block; }
+
+/* Shared building blocks — panels, groups, slider rows, inputs. */
+.panel, .matrix-box, .col {
+  background: linear-gradient(180deg, var(--panel-bg) 0%, var(--panel-bg2, #1b1510) 100%);
+  border: 1px solid var(--panel-border); border-radius: 4px;
+  box-shadow: 2px 2px 4px var(--panel-shadow); padding: 10px 12px;
+}
+.panel { width: 100%; max-width: 1140px; margin-bottom: 8px; }
+.sec-hdr, .panel h2 {
+  font-size: 12px; font-weight: 800; letter-spacing: 0.10em;
+  color: var(--chrome); text-transform: uppercase; margin: 4px 0 8px;
+  border-bottom: 1px solid var(--toxic-dim, rgba(62, 201, 184, 0.35)); padding-bottom: 2px;
+}
+.sec-hdr:first-child { margin-top: 0; }
+.grp {
+  background: var(--grp-bg, rgba(14, 11, 8, 0.7)); border: 1px solid var(--panel-border);
+  border-radius: 4px; padding: 7px 9px; margin-bottom: 7px;
+}
+.grp:last-child { margin-bottom: 0; }
+.grp-title {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10px; font-weight: 800; letter-spacing: 0.08em;
+  color: var(--gold); margin-bottom: 5px; text-transform: uppercase;
+}
+.wf-row { display: flex; gap: 3px; margin-bottom: 5px; flex-wrap: wrap; }
+.wf-row button {
+  flex: 1 1 40%; padding: 4px 2px; border: 1px solid var(--steel-med); border-radius: 2px;
+  background: var(--steel-dark); color: var(--chrome); font-size: 10px;
+  font-weight: 600; cursor: pointer;
+  box-shadow: 0 1px 0 rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.05);
+}
+.wf-row button:hover { border-color: var(--toxic-dark); color: var(--toxic-light); }
+.wf-row button.active {
+  background: var(--toxic); border-color: var(--toxic-light);
+  color: var(--toxic-ink, #0e1a17); font-weight: 700;
+  box-shadow: inset 0 2px 4px rgba(0,0,0,0.35);
+}
+.srow {
+  display: grid; grid-template-columns: 56px 1fr 48px;
+  align-items: center; gap: 6px; margin-bottom: 3px;
+}
+.srow label { font-size: 10px; color: var(--logo-red-light); white-space: nowrap; }
+.srow .val {
+  font: 10px monospace; color: var(--lcd-ink); text-align: right;
+  background: var(--lcd-bg); border: 1px solid #4a4234;
+  border-radius: 2px; padding: 1px 4px;
+}
+input[type=range] {
+  -webkit-appearance: none; appearance: none; width: 100%; height: 12px;
+  background: var(--track-bg, #14100c); border: 1px solid var(--steel-med);
+  border-radius: 3px; outline: none;
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 12px; height: 16px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, var(--toxic) 0%, var(--toxic) 28%, #52452f 28%, #3d332a 100%);
+  border: 1px solid #1c1610;
+  box-shadow: 0 1px 2px rgba(0,0,0,0.6); cursor: grab;
+}
+input[type=range]::-moz-range-thumb {
+  width: 12px; height: 16px; border-radius: 2px;
+  background: linear-gradient(180deg, var(--toxic) 0%, var(--toxic) 28%, #52452f 28%, #3d332a 100%);
+  border: 1px solid #1c1610; box-shadow: 0 1px 2px rgba(0,0,0,0.6); cursor: grab;
+}
+.winput {
+  padding: 5px 6px; background: var(--track-bg, #171210); color: var(--gold-light);
+  border: 1px solid var(--toxic-dark); border-radius: 2px; font-size: 11px;
+}
+.btn-toxic {
+  padding: 5px 12px; background: var(--toxic); color: var(--toxic-ink, #0e1a17);
+  border: 1px solid var(--toxic-light); border-radius: 2px; cursor: pointer; font-weight: 700;
+  box-shadow: 0 2px 0 rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.15);
+}
+.btn-plain {
+  padding: 5px 12px; background: var(--steel-dark); color: var(--gold);
+  border: 1px solid var(--steel-med); border-radius: 2px; cursor: pointer; font-weight: 700;
+}
+
+/* Presets tab: shelf of named entries + save bar. */
+.shelves {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.shelf {
+  background: var(--grp-bg, rgba(16, 12, 9, 0.8)); border: 1px solid var(--panel-border);
+  border-radius: 4px; padding: 8px; min-height: 120px; display: flex; flex-direction: column;
+}
+.shelf-hdr {
+  display: flex; justify-content: space-between; align-items: center;
+  border-bottom: 1px solid var(--panel-border); padding-bottom: 4px; margin-bottom: 6px;
+}
+.shelf-hdr span:first-child { color: var(--gold); font-weight: 800; font-size: 11px; letter-spacing: 0.08em; }
+.shelf-hdr span:last-child { color: var(--logo-red); font: 10px monospace; }
+.shelf-list { overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.shelf-list .pl-row { display: flex; gap: 4px; }
+.shelf-list .pl-row button {
+  text-align: left; padding: 4px 6px; background: transparent; border: 1px solid transparent;
+  border-radius: 3px; color: var(--chrome); font-size: 11px; cursor: pointer; flex: 1;
+}
+.shelf-list .pl-row button:hover { background: var(--panel-bg); color: var(--gold-light); }
+.shelf-list .pl-row button.active {
+  background: var(--toxic-deep); border-color: var(--toxic-dark);
+  color: var(--toxic-light); font-weight: 700;
+}
+.shelf-list .pl-row .del {
+  flex: 0 0 auto; color: var(--logo-red-light); border-color: var(--steel-med);
+}
