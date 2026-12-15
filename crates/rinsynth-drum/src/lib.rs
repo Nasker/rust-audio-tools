@@ -363,6 +363,24 @@ impl DrumEngine {
         self.parts[part as usize].params
     }
 
+    /// Bulk-assign a part's params (kit restore) — same clamps as the
+    /// individual setters.
+    pub fn set_params(&mut self, part: Part, p: PartParams) {
+        let q = &mut self.parts[part as usize].params;
+        q.tune = p.tune.clamp(0.0, 1.0);
+        q.decay = p.decay.clamp(0.0, 1.0);
+        q.tone = p.tone.clamp(0.0, 1.0);
+        q.level = p.level.clamp(0.0, 1.0);
+        q.pan = p.pan.clamp(0.0, 1.0);
+        q.send = p.send.clamp(0.0, 1.0);
+        q.fmode = p.fmode % 5;
+        q.fcut = p.fcut.clamp(0.0, 1.0);
+        q.fres = p.fres.clamp(0.0, 1.0);
+        q.dtype = p.dtype % 5;
+        q.drv = p.drv.clamp(0.0, 1.0);
+        q.dmix = p.dmix.clamp(0.0, 1.0);
+    }
+
     pub fn set_part_param(&mut self, part: Part, param: PartParam, v: f32) {
         let p = &mut self.parts[part as usize].params;
         match param {
@@ -398,11 +416,25 @@ impl DrumEngine {
         self.parts[part as usize].sample.has_sample()
     }
 
+    /// The slot's PCM data (empty when unused) — for firmware persistence.
+    pub fn sample_data(&self, part: Part) -> &[f32] {
+        &self.parts[part as usize].sample.data
+    }
+
     // -- master / FX ----------------------------------------------------
 
     /// Master drive into the output soft clip (0..1 → 1..6x pre-gain).
     pub fn set_drive(&mut self, v: f32) {
         self.drive = 1.0 + v.clamp(0.0, 1.0) * 5.0;
+    }
+
+    /// Raw pre-gain multiplier (1.0 = unity) — for persistence round-trips.
+    pub fn drive(&self) -> f32 {
+        self.drive
+    }
+
+    pub fn set_drive_raw(&mut self, v: f32) {
+        self.drive = v.clamp(1.0, 6.0);
     }
 
     pub fn set_fx_kind(&mut self, slot: usize, kind: FxKind) {

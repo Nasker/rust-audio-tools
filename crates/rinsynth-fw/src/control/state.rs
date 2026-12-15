@@ -42,6 +42,10 @@ static WEB_READY: AtomicBool = AtomicBool::new(false);
 /// a frozen pair localizes a stall without a debugger.
 static RENDER_BLOCKS: AtomicU32 = AtomicU32::new(0);
 static LOOP_STAGE: AtomicU32 = AtomicU32::new(0);
+/// Last NVS op's raw esp_err_t codes packed `open<<16 | call<<8 | commit`
+/// (ESP_OK = 0) — firmware blob persistence has no serial console either.
+static NVS_SAVE_ERR: AtomicU32 = AtomicU32::new(0);
+static NVS_LOAD_ERR: AtomicU32 = AtomicU32::new(0);
 
 pub fn active_voices() -> usize {
     ACTIVE_VOICES.load(Ordering::Relaxed)
@@ -123,4 +127,14 @@ pub fn web_ready() -> bool {
 }
 pub fn set_web_ready(ready: bool) {
     WEB_READY.store(ready, Ordering::Relaxed);
+}
+/// `open_err<<16 | call_err<<8 | commit_err` from the last NVS save/load.
+pub fn nvs_save_err() -> u32 {
+    NVS_SAVE_ERR.load(Ordering::Relaxed)
+}
+pub fn nvs_load_err() -> u32 {
+    NVS_LOAD_ERR.load(Ordering::Relaxed)
+}
+pub fn set_nvs_err(save: bool, packed: u32) {
+    (if save { &NVS_SAVE_ERR } else { &NVS_LOAD_ERR }).store(packed, Ordering::Relaxed);
 }

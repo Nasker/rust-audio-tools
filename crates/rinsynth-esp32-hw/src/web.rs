@@ -605,8 +605,69 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         _ => "UNKNOWN",
     };
     let pr = control::current_preset_index();
+    let mut nvs = esp_idf_sys::nvs_stats_t::default();
+    let nvs_rc = esp_idf_sys::nvs_get_stats(core::ptr::null(), &mut nvs);
+    // Enumerate every NVS entry as "ns.key:type" — drum blobs keep turning
+    // up missing/old after reboots while other namespaces persist.
+    let mut keys = String::new();
+    let mut it: esp_idf_sys::nvs_iterator_t = core::ptr::null_mut();
+    let mut res = esp_idf_sys::nvs_entry_find(
+        c"nvs".as_ptr(),
+        core::ptr::null(),
+        esp_idf_sys::nvs_type_t_NVS_TYPE_ANY,
+        &mut it,
+    );
+    while res == esp_idf_sys::ESP_OK && !it.is_null() {
+        let mut info = esp_idf_sys::nvs_entry_info_t::default();
+        esp_idf_sys::nvs_entry_info(it, &mut info);
+        let ns = core::ffi::CStr::from_ptr(info.namespace_name.as_ptr()).to_string_lossy();
+        let k = core::ffi::CStr::from_ptr(info.key.as_ptr()).to_string_lossy();
+        if !keys.is_empty() {
+            keys.push(',');
+        }
+        keys.push_str(&format!("{ns}.{k}:{}", info.type_));
+        res = esp_idf_sys::nvs_entry_next(&mut it);
+    }
+    if !it.is_null() {
+        esp_idf_sys::nvs_release_iterator(it);
+    }
+    // SPIFFS contents — file persistence is where drum kit/pats/samples live.
+    // A 32-byte hex head of each .bin distinguishes "file absent" from
+    // "file holds old/default content" without a console.
+    let mut files = String::new();
+    if let Ok(rd) = std::fs::read_dir("/spiffs") {
+        for ent in rd.flatten() {
+            let n = ent.file_name().to_string_lossy().to_string();
+            let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+            if !files.is_empty() {
+                files.push(',');
+            }
+            files.push_str(&format!("{n}:{sz}"));
+            if n.ends_with(".bin") {
+                if let Ok(mut f) = std::fs::File::open(ent.path()) {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut head = [0u8; 96];
+                    if let Ok(nrd) = f.read(&mut head) {
+                        files.push_str("|");
+                        for b in &head[..nrd] {
+                            files.push_str(&format!("{b:02x}"));
+                        }
+                    }
+                    if sz > 96 {
+                        let mut tail = [0u8; 16];
+                        if f.seek(SeekFrom::End(-16)).is_ok() && f.read(&mut tail).is_ok() {
+                            files.push_str("~");
+                            for b in &tail {
+                                files.push_str(&format!("{b:02x}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{}}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{},\"nvs\":[{},{},{},{},{},{}],\"nvsse\":{},\"nvsle\":{},\"keys\":\"{}\",\"fs\":\"{}\"}}",
         avg,
         worst,
         lates,
@@ -618,7 +679,17 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         rst_s,
         if pr == usize::MAX { -1i64 } else { pr as i64 },
         control::render_blocks(),
-        control::loop_stage()
+        control::loop_stage(),
+        nvs_rc,
+        nvs.used_entries,
+        nvs.free_entries,
+        nvs.available_entries,
+        nvs.total_entries,
+        nvs.namespace_count,
+        control::nvs_save_err(),
+        control::nvs_load_err(),
+        keys,
+        files
     );
     httpd_resp_set_type(req, c"application/json".as_ptr());
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
@@ -869,10 +940,30 @@ unsafe extern "C" fn grid_get(req: *mut httpd_req_t) -> esp_err_t {
 }
 
 /// Start the SoftAP (+ optional STA) + Captive DNS + HTTP/WS server on Core 0.
+/// Mount the `storage` SPIFFS partition at `/spiffs` if the table has one —
+/// firmwares use it for payload persistence (drum sample slots). Absent or
+/// failed mounts only lose persistence, never boot.
+fn mount_spiffs() {
+    let label = c"storage";
+    let conf = esp_vfs_spiffs_conf_t {
+        base_path: c"/spiffs".as_ptr(),
+        partition_label: label.as_ptr(),
+        max_files: 16,
+        format_if_mount_failed: true,
+    };
+    unsafe {
+        match esp_vfs_spiffs_register(&conf) {
+            ESP_OK => log::info!("spiffs: /spiffs mounted"),
+            e => log::warn!("spiffs: mount failed ({e}) — persistence off"),
+        }
+    }
+}
+
 pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
 
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
+    mount_spiffs();
     let mut wifi = EspWifi::new(modem, sysloop, Some(nvs))?;
     wifi.set_configuration(&WifiConfig::AccessPoint(ap_config()))?;
     wifi.start()?;
@@ -955,7 +1046,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             server_port: 80,
             ctrl_port: 32768,
             max_open_sockets: MAX_HTTPD_SESSIONS as u16,
-            max_uri_handlers: 16,
+            max_uri_handlers: 20,
             max_resp_headers: 8,
             backlog_conn: 5,
             lru_purge_enable: true,
