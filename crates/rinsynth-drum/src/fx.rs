@@ -99,6 +99,10 @@ impl FxSlot {
 pub struct SendFx {
     sr: SampleRate,
     slots: [FxSlot; 3],
+    /// Last normalized p0/p1 written per slot — the effects themselves
+    /// don't expose their tunings, so the UI mirror and kit blob read
+    /// this shadow instead.
+    params: [[f32; 2]; 3],
 }
 
 impl SendFx {
@@ -106,6 +110,7 @@ impl SendFx {
         Self {
             sr: sample_rate,
             slots: [FxSlot::Off, FxSlot::Off, FxSlot::Off],
+            params: [[0.5; 2]; 3],
         }
     }
 
@@ -145,6 +150,16 @@ impl SendFx {
             }
             FxKind::Chorus => FxSlot::Chorus(c),
         };
+        // Shadow = the normalized p0/p1 that reproduces the defaults set above.
+        self.params[slot] = match kind {
+            FxKind::Delay => [(0.28 - 0.02) / 0.98, 0.35],
+            FxKind::Reverb => [0.6, 0.5],
+            FxKind::Distortion | FxKind::Fuzz | FxKind::Crush | FxKind::Fold => {
+                [(2.5 - 1.0) / 9.0, 1.0]
+            }
+            FxKind::Chorus => [(0.8 - 0.05) / 4.95, 0.4],
+            FxKind::Off => [0.5; 2],
+        };
     }
 
     pub fn kind(&self, slot: usize) -> FxKind {
@@ -165,7 +180,19 @@ impl SendFx {
     pub fn set_param(&mut self, slot: usize, which: u8, v: f32) {
         if let Some(s) = self.slots.get_mut(slot) {
             s.set_param(which, v);
+            if let Some(p) = self.params.get_mut(slot).and_then(|p| p.get_mut(which as usize)) {
+                *p = v;
+            }
         }
+    }
+
+    /// Last normalized p0/p1 written to a slot (or its kind defaults).
+    pub fn param(&self, slot: usize, which: u8) -> f32 {
+        self.params
+            .get(slot)
+            .and_then(|p| p.get(which as usize))
+            .copied()
+            .unwrap_or(0.0)
     }
 
     /// Run the send bus through the (up to) three serial slots.

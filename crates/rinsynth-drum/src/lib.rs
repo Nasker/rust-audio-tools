@@ -449,6 +449,11 @@ impl DrumEngine {
         self.send_fx.set_param(slot, which, v);
     }
 
+    /// Last normalized p0/p1 written to an FX slot (kit blob read-back).
+    pub fn fx_param(&self, slot: usize, which: u8) -> f32 {
+        self.send_fx.param(slot, which)
+    }
+
     /// Any voice still sounding — UI/governor bookkeeping.
     pub fn active_voices(&self) -> usize {
         self.parts
