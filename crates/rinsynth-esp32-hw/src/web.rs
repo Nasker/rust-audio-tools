@@ -69,6 +69,9 @@ pub struct WebApp {
     /// full URI (query carries `op=save|load|del&n=name`, or bare for list)
     /// and returns a JSON string. `None` → 404.
     pub preset_handler: Option<fn(&str) -> String>,
+    /// Optional per-device SVG served at `GET /logo.svg`. `None` falls back
+    /// to the shared `RUST IN SYNTH` logo in `assets/logo.svg`.
+    pub logo_svg: Option<&'static [u8]>,
 }
 
 pub fn init_app(app: &'static WebApp) {
@@ -967,10 +970,10 @@ unsafe extern "C" fn asset_get(req: *mut httpd_req_t) -> esp_err_t {
             include_bytes!("../assets/shell.js").as_slice(),
         )
     } else {
-        (
-            c"image/svg+xml".as_ptr(),
-            include_bytes!("../assets/logo.svg").as_slice(),
-        )
+        let logo = app()
+            .and_then(|a| a.logo_svg)
+            .unwrap_or(include_bytes!("../assets/logo.svg").as_slice());
+        (c"image/svg+xml".as_ptr(), logo)
     };
     httpd_resp_set_type(req, mime);
     httpd_resp_set_hdr(req, c"Cache-Control".as_ptr(), c"max-age=300".as_ptr());

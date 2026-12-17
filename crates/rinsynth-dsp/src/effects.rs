@@ -1,7 +1,11 @@
 //! Audio effects: Delay, Reverb, Chorus
 
 
+use std::f32::consts::TAU;
+
 use rinsynth_model::types::{Sample, SampleRate, StereoSample};
+
+use crate::oscillator::sine_lut;
 
 // Schema type lives in the portable model crate; re-exported so
 // `crate::effects::DistortionType` keeps resolving.
@@ -1163,6 +1167,112 @@ impl Distortion {
     }
 }
 
+/// Stereo ring modulation with a shared sine carrier and an adjustable phase offset.
+pub struct RingMod {
+    phase: f32,
+    frequency: f32,
+    stereo: f32,
+    mix: f32,
+    sample_rate: SampleRate,
+    freq_mod: f32,
+    mix_mod: f32,
+}
+
+impl RingMod {
+    pub fn new(sample_rate: SampleRate) -> Self {
+        Self {
+            phase: 0.0,
+            frequency: 220.0,
+            stereo: 0.5,
+            mix: 0.5,
+            sample_rate,
+            freq_mod: 0.0,
+            mix_mod: 0.0,
+        }
+    }
+
+    pub fn set_frequency(&mut self, frequency: f32) {
+        self.frequency = frequency.clamp(1.0, 3000.0);
+    }
+
+    pub fn frequency(&self) -> f32 {
+        self.frequency
+    }
+
+    pub fn set_stereo(&mut self, stereo: f32) {
+        self.stereo = stereo.clamp(0.0, 1.0);
+    }
+
+    pub fn stereo(&self) -> f32 {
+        self.stereo
+    }
+
+    pub fn set_mix(&mut self, mix: f32) {
+        self.mix = mix.clamp(0.0, 1.0);
+    }
+
+    pub fn mix(&self) -> f32 {
+        self.mix
+    }
+
+    pub fn set_mods(&mut self, freq_mod: f32, mix_mod: f32) {
+        self.freq_mod = freq_mod;
+        self.mix_mod = mix_mod;
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: SampleRate) {
+        self.sample_rate = sample_rate;
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+    }
+
+    #[link_section = ".iram1.text"]
+    pub fn process_stereo(&mut self, input: StereoSample) -> StereoSample {
+        let freq = if self.freq_mod == 0.0 {
+            self.frequency
+        } else {
+            (self.frequency * 4.0_f32.powf(self.freq_mod)).clamp(0.5, 6000.0)
+        };
+        let mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
+        let dry = 1.0 - mix;
+
+        self.phase += freq / self.sample_rate.max(1) as f32;
+        if self.phase >= 2.0 {
+            self.phase -= self.phase.floor();
+        } else if self.phase >= 1.0 {
+            self.phase -= 1.0;
+        }
+
+        let c_l = sine_lut(self.phase * TAU);
+        let c_r = if self.stereo <= 1e-4 {
+            c_l
+        } else {
+            let mut p_r = self.phase + self.stereo * 0.5;
+            if p_r >= 1.0 {
+                p_r -= 1.0;
+            }
+            sine_lut(p_r * TAU)
+        };
+        StereoSample::new(input.left * (dry + mix * c_l), input.right * (dry + mix * c_r))
+    }
+}
+
+impl StereoEffect for RingMod {
+    fn process_stereo(&mut self, input: StereoSample) -> StereoSample {
+        self.process_stereo(input)
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: SampleRate) {
+        self.set_sample_rate(sample_rate);
+    }
+
+    fn reset(&mut self) {
+        self.reset();
+    }
+}
+
 // ============================================================================
 // EFFECTS CHAIN
 // ============================================================================
@@ -1170,10 +1280,12 @@ impl Distortion {
 /// Chain of effects processed in series
 pub struct EffectsChain {
     pub distortion: Distortion,
+    pub ring_mod: RingMod,
     pub delay: Delay,
     pub reverb: Reverb,
     pub chorus: Chorus,
     pub distortion_enabled: bool,
+    pub ring_mod_enabled: bool,
     pub delay_enabled: bool,
     pub reverb_enabled: bool,
     pub chorus_enabled: bool,
@@ -1183,10 +1295,12 @@ impl EffectsChain {
     pub fn new(sample_rate: SampleRate) -> Self {
         Self {
             distortion: Distortion::new(),
+            ring_mod: RingMod::new(sample_rate),
             delay: Delay::new(sample_rate),
             reverb: Reverb::new(sample_rate),
             chorus: Chorus::new(sample_rate),
             distortion_enabled: false,
+            ring_mod_enabled: false,
             delay_enabled: false,
             reverb_enabled: false,
             chorus_enabled: false,
@@ -1207,12 +1321,14 @@ impl EffectsChain {
         self.reverb.set_mix_mod(mods.reverb_mix);
         self.chorus
             .set_mods(mods.chorus_rate, mods.chorus_depth, mods.chorus_mix);
+        self.ring_mod.set_mods(mods.ring_mod_freq, mods.ring_mod_mix);
     }
 
     /// Process stereo signal through effects chain
     #[link_section = ".iram1.text"]
     pub fn process_stereo(&mut self, input: StereoSample) -> StereoSample {
         if !self.distortion_enabled
+            && !self.ring_mod_enabled
             && !self.chorus_enabled
             && !self.delay_enabled
             && !self.reverb_enabled
@@ -1224,9 +1340,12 @@ impl EffectsChain {
         // subnormal software traps on Xtensa.
         let mut output = StereoSample::new(input.left + 1e-19, input.right - 1e-19);
 
-        // Process in order: Distortion → Chorus → Delay → Reverb
+        // Process in order: Distortion → RingMod → Chorus → Delay → Reverb
         if self.distortion_enabled {
             output = self.distortion.process_stereo(output);
+        }
+        if self.ring_mod_enabled {
+            output = self.ring_mod.process_stereo(output);
         }
         if self.chorus_enabled {
             output = self.chorus.process_stereo(output);
@@ -1242,12 +1361,14 @@ impl EffectsChain {
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: SampleRate) {
+        self.ring_mod.set_sample_rate(sample_rate);
         self.delay.set_sample_rate(sample_rate);
         self.reverb.set_sample_rate(sample_rate);
         self.chorus.set_sample_rate(sample_rate);
     }
 
     pub fn reset(&mut self) {
+        self.ring_mod.reset();
         self.delay.reset();
         self.reverb.reset();
         self.chorus.reset();
@@ -1399,6 +1520,79 @@ impl EffectsChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_mod_dry_is_bit_transparent() {
+        let mut ring = RingMod::new(44100);
+        ring.set_mix(0.0);
+        let input = StereoSample::new(-0.33, 0.76);
+        for _ in 0..256 {
+            let output = ring.process_stereo(input);
+            assert_eq!(output.left.to_bits(), input.left.to_bits());
+            assert_eq!(output.right.to_bits(), input.right.to_bits());
+        }
+    }
+
+    #[test]
+    fn ring_mod_dc_follows_the_sine_carrier() {
+        let mut ring = RingMod::new(4096);
+        ring.set_frequency(128.0);
+        ring.set_stereo(0.0);
+        ring.set_mix(1.0);
+        for i in 1..=64 {
+            let output = ring.process_stereo(StereoSample::from_mono(0.75));
+            let expected = 0.75 * (i as f32 * TAU / 32.0).sin();
+            assert!((output.left - expected).abs() < 1e-6);
+            assert_eq!(output.left, output.right);
+        }
+    }
+
+    #[test]
+    fn ring_mod_stereo_offsets_are_quadrature_and_inverted() {
+        for stereo in [0.5, 1.0] {
+            let mut ring = RingMod::new(4096);
+            ring.set_frequency(128.0);
+            ring.set_stereo(stereo);
+            ring.set_mix(1.0);
+            for i in 1..=64 {
+                let output = ring.process_stereo(StereoSample::from_mono(1.0));
+                let phase = i as f64 / 32.0 + f64::from(stereo) * 0.5;
+                let expected = (phase * std::f64::consts::TAU).sin() as f32;
+                assert!((output.right - expected).abs() < 1e-6, "stereo={stereo} sample={i}");
+                if stereo == 1.0 {
+                    assert!((output.right + output.left).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_mod_chain_bypass_modulation_and_reset() {
+        let mut fx = EffectsChain::new(1600);
+        fx.ring_mod.set_frequency(50.0);
+        fx.set_fx_mods(&rinsynth_model::mod_matrix::FxMods {
+            ring_mod_freq: 1.0,
+            ring_mod_mix: 0.5,
+            ..Default::default()
+        });
+        let input = StereoSample::from_mono(1.0);
+        let bypassed = fx.process_stereo(input);
+        assert_eq!(bypassed.left, input.left);
+        assert_eq!(bypassed.right, input.right);
+
+        fx.set_sample_rate(800);
+        fx.ring_mod_enabled = true;
+        let first = fx.process_stereo(input);
+        assert!((first.left - 1.0).abs() < 1e-6);
+        assert!(first.right.abs() < 1e-6);
+        let second = fx.process_stereo(input);
+        assert!(second.left.abs() < 1e-6);
+        assert!((second.right + 1.0).abs() < 1e-6);
+        fx.reset();
+        let reset = fx.process_stereo(input);
+        assert_eq!(reset.left, first.left);
+        assert_eq!(reset.right, first.right);
+    }
 
     /// Render a 440 Hz sine through the chain with only the distortion stage
     /// enabled at the given type.

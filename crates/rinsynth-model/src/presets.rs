@@ -207,6 +207,16 @@ pub struct Preset {
     #[serde(default)]
     pub distortion_type: DistortionType,
 
+    // Effects - Ring Mod
+    #[serde(default)]
+    pub ring_mod_enabled: bool,
+    #[serde(default = "default_ring_mod_freq")]
+    pub ring_mod_freq: f32,
+    #[serde(default = "default_ring_mod_stereo")]
+    pub ring_mod_stereo: f32,
+    #[serde(default = "default_ring_mod_mix")]
+    pub ring_mod_mix: f32,
+
     // Effects - Delay
     #[serde(default)]
     pub delay_enabled: bool,
@@ -350,6 +360,10 @@ impl Default for Preset {
             distortion_drive: 0.0,
             distortion_mix: 0.5,
             distortion_type: DistortionType::Tube,
+            ring_mod_enabled: false,
+            ring_mod_freq: default_ring_mod_freq(),
+            ring_mod_stereo: default_ring_mod_stereo(),
+            ring_mod_mix: default_ring_mod_mix(),
             delay_enabled: false,
             delay_time: 0.3,
             delay_feedback: 0.3,
@@ -483,6 +497,18 @@ impl std::fmt::Display for PresetError {
 impl std::error::Error for PresetError {}
 
 /// Get the default presets directory path
+fn default_ring_mod_freq() -> f32 {
+    220.0
+}
+
+fn default_ring_mod_stereo() -> f32 {
+    0.5
+}
+
+fn default_ring_mod_mix() -> f32 {
+    0.5
+}
+
 fn default_bpm() -> f32 {
     120.0
 }
@@ -2322,6 +2348,10 @@ mod tests {
         assert_eq!(p.tempo_bpm, 120.0); // defaulted
         assert!(!p.lfo1_sync);
         assert_eq!(p.delay_beats, 1.0);
+        assert!(!p.ring_mod_enabled);
+        assert_eq!(p.ring_mod_freq, 220.0);
+        assert_eq!(p.ring_mod_stereo, 0.5);
+        assert_eq!(p.ring_mod_mix, 0.5);
     }
 
     #[test]

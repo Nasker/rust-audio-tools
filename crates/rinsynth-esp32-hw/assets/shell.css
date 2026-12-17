@@ -25,9 +25,10 @@ body {
   padding: 14px 16px; position: relative;
 }
 .topbar .ver { font: 10px monospace; color: var(--gold-dark); justify-self: start; }
-.topbar .chrome-title { filter: drop-shadow(0 2px 3px rgba(0,0,0,0.7)); white-space: nowrap; }
+.topbar .chrome-title { color: var(--toxic); filter: drop-shadow(0 2px 3px rgba(0,0,0,0.7)); white-space: nowrap; }
 .topbar .chrome-title svg { display: block; width: min(500px, 56vw); height: auto; }
 .topbar .logo-mark { fill: var(--toxic); }
+.topbar .logo-stroke { stroke: var(--toxic); }
 .topbar .subtitle {
   font-size: 9px; letter-spacing: 0.30em; color: var(--gold-dark);
   text-transform: uppercase; justify-self: end;

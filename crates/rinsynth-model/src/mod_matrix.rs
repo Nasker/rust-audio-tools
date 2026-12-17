@@ -149,6 +149,8 @@ pub enum ModDest {
     // Second serial filter
     Filter2Cutoff,
     Filter2Resonance,
+    RingModFreq,
+    RingModMix,
 }
 
 impl ModDest {
@@ -185,6 +187,8 @@ impl ModDest {
             ModDest::ChorusRate => "Chorus Rate",
             ModDest::ChorusDepth => "Chorus Depth",
             ModDest::ChorusMix => "Chorus Mix",
+            ModDest::RingModFreq => "Ring Mod Freq",
+            ModDest::RingModMix => "Ring Mod Mix",
             ModDest::Lfo1Rate => "LFO 1 Rate",
             ModDest::Lfo2Rate => "LFO 2 Rate",
             ModDest::Lfo3Rate => "LFO 3 Rate",
@@ -228,6 +232,8 @@ impl ModDest {
             ModDest::ChorusRate,
             ModDest::ChorusDepth,
             ModDest::ChorusMix,
+            ModDest::RingModFreq,
+            ModDest::RingModMix,
             ModDest::Lfo1Rate,
             ModDest::Lfo2Rate,
             ModDest::Lfo3Rate,
@@ -315,7 +321,9 @@ pub fn dest_range(dest: ModDest) -> f32 {
         | ModDest::ReverbMix
         | ModDest::ChorusRate
         | ModDest::ChorusDepth
-        | ModDest::ChorusMix => 1.0,
+        | ModDest::ChorusMix
+        | ModDest::RingModFreq
+        | ModDest::RingModMix => 1.0,
         ModDest::Lfo1Rate | ModDest::Lfo2Rate | ModDest::Lfo3Rate => 1.0,
         ModDest::Lfo1Depth | ModDest::Lfo2Depth | ModDest::Lfo3Depth => 1.0,
     }
@@ -324,7 +332,7 @@ pub fn dest_range(dest: ModDest) -> f32 {
 /// Global effect destinations, evaluated once per sample at VoiceManager
 /// level (global LFOs + the strongest active voice's values) and applied
 /// to the effects chain by the engine/plugin render loops.
-pub const FX_DESTS: [ModDest; 7] = [
+pub const FX_DESTS: [ModDest; 9] = [
     ModDest::DelayTime,
     ModDest::DelayFeedback,
     ModDest::DelayMix,
@@ -332,6 +340,8 @@ pub const FX_DESTS: [ModDest; 7] = [
     ModDest::ChorusRate,
     ModDest::ChorusDepth,
     ModDest::ChorusMix,
+    ModDest::RingModFreq,
+    ModDest::RingModMix,
 ];
 
 /// Bitmask covering all global FX destinations (for `used_dests` checks).
@@ -341,14 +351,16 @@ pub const FX_MOD_MASK: u64 = (1 << ModDest::DelayTime as u64)
     | (1 << ModDest::ReverbMix as u64)
     | (1 << ModDest::ChorusRate as u64)
     | (1 << ModDest::ChorusDepth as u64)
-    | (1 << ModDest::ChorusMix as u64);
+    | (1 << ModDest::ChorusMix as u64)
+    | (1 << ModDest::RingModFreq as u64)
+    | (1 << ModDest::RingModMix as u64);
 
 /// Resolved offsets for the global FX destinations, in destination units.
 ///
 /// `delay_time` is additive seconds on top of the base delay time;
-/// `delay_feedback`/`delay_mix`/`reverb_mix`/`chorus_mix` are additive 0..1
-/// amounts; `chorus_rate` is an exponent applied as `rate * 4^v` (±2
-/// octaves); `chorus_depth` is scaled to ±5 ms by the chorus itself.
+/// feedback and mix offsets are additive 0..1 amounts; `chorus_rate` and
+/// `ring_mod_freq` are exponents applied as `base * 4^v` (±2 octaves).
+/// `chorus_depth` is scaled to ±5 ms by the chorus itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FxMods {
     pub delay_time: f32,
@@ -358,6 +370,8 @@ pub struct FxMods {
     pub chorus_rate: f32,
     pub chorus_depth: f32,
     pub chorus_mix: f32,
+    pub ring_mod_freq: f32,
+    pub ring_mod_mix: f32,
 }
 
 /// One routing slot: `dest += source_value * amount * dest_range(dest)`.

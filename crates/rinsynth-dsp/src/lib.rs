@@ -15,7 +15,7 @@ pub mod oscillator;
 pub mod voice;
 
 pub use arpeggiator::Arpeggiator;
-pub use effects::{Chorus, Delay, Distortion, Effect, EffectsChain, Reverb};
+pub use effects::{Chorus, Delay, Distortion, Effect, EffectsChain, Reverb, RingMod};
 pub use embedded::EmbeddedEngine;
 pub use envelope::{ADSREnvelope, AREnvelope, Envelope, EnvelopeState};
 pub use filter::{cc_to_cutoff, cc_to_resonance, Filter, FilterMode, SVFilter};

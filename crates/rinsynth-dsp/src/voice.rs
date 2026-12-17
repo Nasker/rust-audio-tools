@@ -1515,6 +1515,8 @@ impl VoiceManager {
             chorus_rate: m.offset_for(ModDest::ChorusRate, get),
             chorus_depth: m.offset_for(ModDest::ChorusDepth, get),
             chorus_mix: m.offset_for(ModDest::ChorusMix, get),
+            ring_mod_freq: m.offset_for(ModDest::RingModFreq, get),
+            ring_mod_mix: m.offset_for(ModDest::RingModMix, get),
         };
     }
 
@@ -3278,7 +3280,7 @@ mod tests {
             assert!(d.is_global_fx(), "{d:?} must be in the FX mask");
             assert!(!d.is_per_voice(), "{d:?} must not be per-voice");
         }
-        assert_eq!(FX_DESTS.len(), 7);
+        assert_eq!(FX_DESTS.len(), 9);
     }
 
     /// A routed global source (mod wheel) produces FX offsets even with no
@@ -3293,6 +3295,18 @@ mod tests {
             amount: 0.4,
             enabled: true,
         };
+        m.slots[1] = ModSlot {
+            source: ModSource::ModWheel,
+            dest: ModDest::RingModFreq,
+            amount: -0.5,
+            enabled: true,
+        };
+        m.slots[2] = ModSlot {
+            source: ModSource::ModWheel,
+            dest: ModDest::RingModMix,
+            amount: 0.25,
+            enabled: true,
+        };
         vm.set_mod_matrix(m);
         vm.set_mod_wheel(1.0);
         let _ = vm.next_sample_stereo();
@@ -3301,6 +3315,8 @@ mod tests {
             "mod wheel should drive ReverbMix offset, got {}",
             vm.fx_mods().reverb_mix
         );
+        assert_eq!(vm.fx_mods().ring_mod_freq, -0.5);
+        assert_eq!(vm.fx_mods().ring_mod_mix, 0.25);
 
         // Wheel back down → offset disappears (no drift, no latching).
         // update_fx_mods runs once per CONTROL_DIV samples, so pump a full

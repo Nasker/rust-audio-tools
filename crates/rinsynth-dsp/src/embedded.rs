@@ -30,7 +30,7 @@ use super::filter::FilterMode;
 use super::oscillator::sine_lut;
 use rinsynth_model::event::{NoteEvent, SynthEventKind, WaveformType};
 use rinsynth_model::lfo::{LfoDestination, LfoWaveform, LFO};
-use rinsynth_model::mod_matrix::{ModDest, ModMatrix, ModSlot, ModSource, MOD_SLOTS};
+use rinsynth_model::mod_matrix::{FxMods, ModDest, ModMatrix, ModSlot, ModSource, MOD_SLOTS};
 use rinsynth_model::param_spec::cc_to_plain;
 use rinsynth_model::params::{CCMapping, SynthParam};
 use rinsynth_model::presets::Preset;
@@ -307,6 +307,7 @@ pub struct LeanVoice {
     smooth_cutoff: Frequency,
     lfo: LFO,
     lfo2: LFO,
+    last_lfos: [f32; 2],
     lfo_rate: f32,
     lfo_depth: f32,
     lfo_dest: LfoDestination,
@@ -331,6 +332,7 @@ pub struct LeanVoice {
     osc4_fm: f32,
     /// Audio-rate Ring-Mod amount from Osc4 -> Osc1Level/Amplitude
     osc4_rm: f32,
+    last_osc4: f32,
     /// Unison pitch multiplier (mono-mode voice stacking) — folded into
     /// `set_osc_freqs`; 1.0 for a plain poly/mono voice.
     uni_mul: f32,
@@ -400,6 +402,7 @@ impl LeanVoice {
             smooth_cutoff: 8000.0,
             lfo: LFO::new(ctrl_sr),
             lfo2: LFO::new(ctrl_sr),
+            last_lfos: [0.0; 2],
             lfo_rate: 4.0,
             lfo_depth: 0.0,
             lfo_dest: LfoDestination::Off,
@@ -420,6 +423,7 @@ impl LeanVoice {
             env3_amp: 0.0,
             osc4_fm: 0.0,
             osc4_rm: 0.0,
+            last_osc4: 0.0,
             uni_mul: 1.0,
             uni_gain: (1.0, 1.0),
             // Force both dirty caches to miss on the first control tick.
@@ -591,6 +595,7 @@ impl LeanVoice {
         self.lfo.set_depth(eff_depth);
         let lfo1 = self.lfo.next_value(); // -eff_depth..eff_depth
         let lfo2 = self.lfo2.next_value();
+        self.last_lfos = [lfo1, lfo2];
 
         let mut all_pitch_semi = if self.lfo_dest == LfoDestination::Pitch {
             lfo1 * 2.0
@@ -803,7 +808,10 @@ impl LeanVoice {
                 || self.gains[i].1 > 1e-6
                 || self.target_gains[i].0 > 0.0
                 || self.target_gains[i].1 > 0.0
-                || (i == 3 && (self.osc4_fm != 0.0 || self.osc4_rm != 0.0))
+                || (i == 3
+                    && (self.osc4_fm != 0.0
+                        || self.osc4_rm != 0.0
+                        || active_slots.iter().any(|s| s.source == ModSource::Osc4)))
             {
                 self.osc_live |= 1 << i;
             }
@@ -868,6 +876,7 @@ impl LeanVoice {
                 gains[3].1 += self.gain_steps[3].1;
             }
             let v = self.oscs[3].next();
+            self.last_osc4 = v;
             l += v * gains[3].0;
             r += v * gains[3].1;
             if self.osc4_fm != 0.0 {
@@ -929,6 +938,8 @@ pub struct EmbeddedEngine {
     pub mod_matrix: ModMatrix,
     active_slots: [ModSlot; MOD_SLOTS],
     num_active_slots: usize,
+    ring_mod_routed: bool,
+    ring_mod_phase: u32,
     cc_mapping: CCMapping,
     master_volume: f32,
     /// Post-FX master gain after audio-taper + one-pole per-sample smoothing
@@ -972,6 +983,8 @@ impl EmbeddedEngine {
             mod_matrix: ModMatrix::default(),
             active_slots: [ModSlot::default(); MOD_SLOTS],
             num_active_slots: 0,
+            ring_mod_routed: false,
+            ring_mod_phase: 0,
             cc_mapping: CCMapping::default_mappings(),
             master_volume: 0.7,
             smooth_master_gain: 0.7 * (0.75 + 0.75 * 0.7),
@@ -1227,9 +1240,13 @@ impl EmbeddedEngine {
         let mut n = 0;
         let mut fm = 0.0f32;
         let mut rm = 0.0f32;
+        self.ring_mod_routed = false;
+        self.ring_mod_phase = 0;
         for slot in &self.mod_matrix.slots {
             if slot.enabled && slot.source != ModSource::Off && slot.dest != ModDest::Off && slot.amount != 0.0 {
-                if slot.source == ModSource::Osc4 {
+                let ring_mod = matches!(slot.dest, ModDest::RingModFreq | ModDest::RingModMix);
+                self.ring_mod_routed |= ring_mod;
+                if slot.source == ModSource::Osc4 && !ring_mod {
                     match slot.dest {
                         ModDest::AllPitch | ModDest::Osc1Pitch | ModDest::Osc2Pitch => {
                             fm += slot.amount;
@@ -1246,6 +1263,9 @@ impl EmbeddedEngine {
             }
         }
         self.num_active_slots = n;
+        if !self.ring_mod_routed {
+            self.effects.ring_mod.set_mods(0.0, 0.0);
+        }
         for v in &mut self.voices {
             v.osc4_fm = fm;
             v.osc4_rm = rm;
@@ -1260,6 +1280,38 @@ impl EmbeddedEngine {
         if idx < MOD_SLOTS {
             self.mod_matrix.slots[idx] = slot;
             self.repack_mod_slots();
+        }
+    }
+
+    fn ring_mod_offsets(&self) -> FxMods {
+        let get = |source| match source {
+            ModSource::Off => 0.0,
+            ModSource::Constant => 1.0,
+            ModSource::ModWheel => self.mod_wheel,
+            ModSource::Aftertouch => self.aftertouch,
+            ModSource::PitchBend => self.pitch_bend,
+            _ => self.voices[..self.pool_len].iter().filter(|v| v.active).fold(
+                0.0_f32,
+                |strongest, v| {
+                    let value = match source {
+                        ModSource::Lfo1 => v.last_lfos[0],
+                        ModSource::Lfo2 | ModSource::Lfo3 => v.last_lfos[1],
+                        ModSource::AmpEnv => v.last_amp,
+                        ModSource::FilterEnv => v.fenv_amp,
+                        ModSource::Env3 | ModSource::Env4 => v.env3_amp,
+                        ModSource::Velocity => v.velocity,
+                        ModSource::KeyTrack => v.key_track,
+                        ModSource::Osc4 if v.osc_live & 8 != 0 => v.last_osc4,
+                        _ => 0.0,
+                    };
+                    if value.abs() > strongest.abs() { value } else { strongest }
+                },
+            ),
+        };
+        FxMods {
+            ring_mod_freq: self.mod_matrix.offset_for(ModDest::RingModFreq, get),
+            ring_mod_mix: self.mod_matrix.offset_for(ModDest::RingModMix, get),
+            ..Default::default()
         }
     }
 
@@ -1527,6 +1579,11 @@ impl EmbeddedEngine {
         self.effects.set_distortion_drive(preset.distortion_drive);
         self.effects.set_distortion_mix(preset.distortion_mix);
         self.effects.set_distortion_type(preset.distortion_type);
+
+        self.effects.ring_mod_enabled = preset.ring_mod_enabled;
+        self.effects.ring_mod.set_frequency(preset.ring_mod_freq);
+        self.effects.ring_mod.set_stereo(preset.ring_mod_stereo);
+        self.effects.ring_mod.set_mix(preset.ring_mod_mix);
 
         self.effects.set_chorus_enabled(preset.chorus_enabled);
         self.effects.set_chorus_rate(preset.chorus_rate);
@@ -1941,6 +1998,13 @@ impl EmbeddedEngine {
         if self.stereo_width != 1.0 {
             out = out.with_width(self.stereo_width);
         }
+        if self.effects.ring_mod_enabled && self.ring_mod_routed {
+            if self.ring_mod_phase == 0 {
+                let mods = self.ring_mod_offsets();
+                self.effects.ring_mod.set_mods(mods.ring_mod_freq, mods.ring_mod_mix);
+            }
+            self.ring_mod_phase = (self.ring_mod_phase + 1) % CONTROL_DIV;
+        }
         // Per-sample one-pole de-zipper on Master Volume (~15 ms time constant)
         // with an audio-taper makeup curve: 0.0 -> 0.0, 0.5 -> 0.56, 0.7 -> 0.89,
         // 1.0 -> 1.50 (+3.5 dB post-FX digital makeup gain before the DAC).
@@ -1994,6 +2058,44 @@ mod tests {
             peak = peak.max(s.left.abs()).max(s.right.abs());
         }
         assert!(peak > 0.02, "expected audible output, peak={peak}");
+    }
+
+    #[test]
+    fn ring_mod_loads_preset_and_routes_global_controls() {
+        let mut e = EmbeddedEngine::new(2, 1600);
+        let mut p = Preset {
+            ring_mod_enabled: true,
+            ring_mod_freq: 100.0,
+            ring_mod_stereo: 0.0,
+            ring_mod_mix: 0.5,
+            ..Default::default()
+        };
+        p.mod_matrix.slots[0] = ModSlot {
+            source: ModSource::Constant,
+            dest: ModDest::RingModFreq,
+            amount: 1.0,
+            enabled: true,
+        };
+        p.mod_matrix.slots[1] = ModSlot {
+            source: ModSource::ModWheel,
+            dest: ModDest::RingModMix,
+            amount: 0.5,
+            enabled: true,
+        };
+        e.apply_preset(&p);
+        e.set_mod_wheel(1.0);
+        assert!(e.effects.ring_mod_enabled);
+        assert_eq!(e.effects.ring_mod.frequency(), 100.0);
+        assert_eq!(e.effects.ring_mod.stereo(), 0.0);
+        assert_eq!(e.effects.ring_mod.mix(), 0.5);
+        e.next_sample_stereo();
+        let s = e.effects.ring_mod.process_stereo(StereoSample::from_mono(1.0));
+        assert!(s.left.abs() < 1e-6);
+        assert!(s.right.abs() < 1e-6);
+
+        e.apply_preset(&Preset::default());
+        assert!(!e.effects.ring_mod_enabled);
+        assert!(!e.ring_mod_routed);
     }
 
     #[test]
