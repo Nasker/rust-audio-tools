@@ -42,6 +42,7 @@ pub struct StepFires {
 pub struct Sequencer {
     pub patterns: [Pattern; PATTERN_COUNT],
     pub pattern_idx: usize,
+    mute_mask: u16,
     bpm: f32,
     /// 0..0.75 — fraction of a step by which odd steps are delayed.
     swing: f32,
@@ -62,6 +63,7 @@ impl Sequencer {
         Self {
             patterns: std::array::from_fn(|_| Pattern::empty()),
             pattern_idx: 0,
+            mute_mask: 0,
             bpm: 120.0,
             swing: 0.0,
             playing: false,
@@ -96,6 +98,29 @@ impl Sequencer {
 
     pub fn step(&self) -> usize {
         self.step
+    }
+
+    pub fn is_muted(&self, part: usize) -> bool {
+        part < PART_COUNT && self.mute_mask & (1 << part) != 0
+    }
+
+    pub fn set_muted(&mut self, part: usize, muted: bool) {
+        if part < PART_COUNT {
+            let bit = 1 << part;
+            if muted {
+                self.mute_mask |= bit;
+            } else {
+                self.mute_mask &= !bit;
+            }
+        }
+    }
+
+    pub fn mute_mask(&self) -> u16 {
+        self.mute_mask
+    }
+
+    pub fn set_mute_mask(&mut self, mask: u16) {
+        self.mute_mask = mask & ((1 << PART_COUNT) - 1);
     }
 
     /// External MIDI clock (24 PPQN). Each pulse counts down toward the
@@ -204,6 +229,9 @@ impl Sequencer {
         let mut hits = [(0usize, 0u8); PART_COUNT];
         let mut count = 0;
         for (i, row) in pat.steps.iter().enumerate() {
+            if self.is_muted(i) {
+                continue;
+            }
             let v = row[cur];
             if v > 0 {
                 hits[count] = (i, v);
@@ -215,5 +243,39 @@ impl Sequencer {
             count,
             step: cur,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequencer_mute_preserves_steps_and_unmuting_resumes_hits() {
+        let mut seq = Sequencer::new(44100);
+        assert_eq!(seq.mute_mask(), 0);
+        seq.set_step(0, 0, 90);
+        seq.set_step(1, 0, 127);
+        seq.set_muted(1, true);
+        seq.transport(Transport::Start);
+        let fires = seq.advance(0).unwrap();
+        assert_eq!(&fires.hits[..fires.count], &[(0, 90)]);
+        assert_eq!(seq.step_vel(1, 0), 127);
+
+        seq.set_muted(1, false);
+        seq.transport(Transport::Start);
+        let fires = seq.advance(0).unwrap();
+        assert_eq!(&fires.hits[..fires.count], &[(0, 90), (1, 127)]);
+    }
+
+    #[test]
+    fn mute_mask_ignores_bits_outside_the_part_count() {
+        let mut seq = Sequencer::new(44100);
+        seq.set_mute_mask(u16::MAX);
+        assert_eq!(seq.mute_mask(), (1 << PART_COUNT) - 1);
+        seq.set_muted(PART_COUNT, false);
+        assert!(seq.is_muted(PART_COUNT - 1));
+        assert!(!seq.is_muted(PART_COUNT));
+        assert_eq!(seq.mute_mask(), (1 << PART_COUNT) - 1);
     }
 }

@@ -99,3 +99,12 @@ impl ExpEnv {
 pub fn map_exp(v: f32, lo: f32, hi: f32) -> f32 {
     lo * (hi / lo).powf(v.clamp(0.0, 1.0))
 }
+
+/// Velocity → amplitude taper. Quadratic: ~-6 dB at 70%, ~-12 dB at half
+/// velocity, ~-25 dB on ghost hits — enough range to actually feel, unlike
+/// the old `0.55 + 0.45·v` linear floor (≈5 dB total).
+#[inline]
+pub fn vel_amp(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    v * v
+}

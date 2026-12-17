@@ -12,7 +12,7 @@
 use rinsynth_dsp::{Filter, FilterMode, SVFilter};
 use rinsynth_model::types::SampleRate;
 
-use crate::dsp_util::{map_exp, sin_t, sq_t, ExpEnv, Noise};
+use crate::dsp_util::{map_exp, sin_t, sq_t, vel_amp, ExpEnv, Noise};
 use crate::PartParams;
 
 pub trait DrumVoice {
@@ -108,7 +108,7 @@ impl DrumVoice for Kick {
         // tone → click level for the first half, drive for the second
         self.click_gain = (p.tone * 2.0).min(1.0) * 0.5;
         self.drive = 1.0 + ((p.tone - 0.4).max(0.0) / 0.6) * 2.5;
-        self.amp_env.level = 0.55 + 0.45 * vel;
+        self.amp_env.level = vel_amp(vel);
         self.sweep_env.level = 1.0;
         self.click_env.level = 1.0;
         self.phase = 0.0;
@@ -175,8 +175,8 @@ impl DrumVoice for Snare {
         // tone → noise filter brightness + noise share of the mix
         self.filt.set_cutoff(1000.0 + p.tone * 3200.0);
         self.noise_mix = 0.45 + 0.5 * p.tone;
-        self.tone_env.level = (0.55 + 0.45 * vel) * (1.0 - 0.5 * p.tone);
-        self.noise_env.level = 0.55 + 0.45 * vel;
+        self.tone_env.level = (vel_amp(vel)) * (1.0 - 0.5 * p.tone);
+        self.noise_env.level = vel_amp(vel);
         self.phase = 0.0;
         self.filt.reset();
     }
@@ -248,7 +248,7 @@ impl DrumVoice for Tom {
         self.amp_env
             .set_decay(map_exp(p.decay, 120.0, 1400.0), self.sr);
         self.click_gain = p.tone * 0.3;
-        self.amp_env.level = 0.55 + 0.45 * vel;
+        self.amp_env.level = vel_amp(vel);
         self.sweep_env.level = 1.0;
         self.click_env.level = 1.0;
         self.phase = 0.0;
@@ -314,7 +314,7 @@ impl DrumVoice for Hat {
         self.env.set_decay(map_exp(p.decay, lo, hi), self.sr);
         // tone → noise blend (a nod at the 909's sampled hats)
         self.noise_mix = p.tone * 0.35;
-        self.env.level = 0.55 + 0.45 * vel;
+        self.env.level = vel_amp(vel);
         self.filt.reset();
     }
 
@@ -368,7 +368,7 @@ impl DrumVoice for Cymbal {
         self.filt.set_cutoff(3000.0 + p.tune * 6000.0);
         self.env
             .set_decay(map_exp(p.decay, 400.0, 4500.0), self.sr);
-        self.env.level = 0.5 + 0.5 * vel;
+        self.env.level = vel_amp(vel);
         self.filt.reset();
     }
 
@@ -420,7 +420,7 @@ impl DrumVoice for Ride {
         self.filt.set_cutoff(3000.0 + p.tone * 5000.0);
         self.env
             .set_decay(map_exp(p.decay, 250.0, 2500.0), self.sr);
-        self.env.level = 0.5 + 0.5 * vel;
+        self.env.level = vel_amp(vel);
         self.filt.reset();
     }
 
@@ -476,7 +476,7 @@ impl DrumVoice for Clap {
         self.filt.set_cutoff(900.0 + p.tone * 1400.0);
         self.env
             .set_decay(map_exp(p.decay, 100.0, 1800.0), self.sr);
-        self.vel = 0.55 + 0.45 * vel;
+        self.vel = vel_amp(vel);
         self.env.level = 0.0;
         self.t = 0;
         self.filt.reset();
@@ -553,7 +553,7 @@ impl DrumVoice for Rim {
         self.f2 = 1667.0 * scale;
         self.env
             .set_decay(map_exp(p.decay, 12.0, 90.0), self.sr);
-        self.env.level = 0.55 + 0.45 * vel;
+        self.env.level = vel_amp(vel);
         self.click_env.level = p.tone * 0.7;
         self.ph1 = 0.0;
         self.ph2 = 0.0;
@@ -617,7 +617,7 @@ impl DrumVoice for Bell {
         self.filt.set_cutoff(1500.0 + p.tone * 3000.0);
         self.env
             .set_decay(map_exp(p.decay, 50.0, 600.0), self.sr);
-        self.env.level = 0.55 + 0.45 * vel;
+        self.env.level = vel_amp(vel);
         self.ph1 = 0.0;
         self.ph2 = 0.0;
         self.filt.reset();

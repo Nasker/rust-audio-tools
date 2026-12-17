@@ -8,7 +8,7 @@
 
 use rinsynth_model::types::SampleRate;
 
-use crate::dsp_util::{map_exp, ExpEnv};
+use crate::dsp_util::{map_exp, vel_amp, ExpEnv};
 use crate::PartParams;
 
 /// Longest accepted sample, in frames (~1.5 s @ 44.1 kHz).
@@ -61,7 +61,7 @@ impl SampleVoice {
             .set_decay(map_exp(p.decay, 40.0, 4000.0), sr);
         // tone → bit depth: 0 = pristine 16-bit, 1 = 4-bit crunch
         self.crush_bits = (16.0 - p.tone * 12.0).round().clamp(4.0, 16.0) as u8;
-        self.env.level = 0.55 + 0.45 * vel;
+        self.env.level = vel_amp(vel);
         self.vel = 1.0;
         self.pos = 0.0;
         self.active = true;
