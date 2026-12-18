@@ -612,60 +612,75 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         _ => "UNKNOWN",
     };
     let pr = control::current_preset_index();
+    // The NVS enumeration + SPIFFS walk below cost hundreds of flash-bus
+    // transactions each — heavy enough that a 2 s /stats poll audibly
+    // stalled the FM render (regression). They're opt-in via /stats?deep.
+    let deep = core::ffi::CStr::from_ptr((*req).uri.as_ptr())
+        .to_str()
+        .unwrap_or("")
+        .contains("deep");
     let mut nvs = esp_idf_sys::nvs_stats_t::default();
-    let nvs_rc = esp_idf_sys::nvs_get_stats(core::ptr::null(), &mut nvs);
+    let nvs_rc = if deep {
+        esp_idf_sys::nvs_get_stats(core::ptr::null(), &mut nvs)
+    } else {
+        0
+    };
     // Enumerate every NVS entry as "ns.key:type" — drum blobs keep turning
     // up missing/old after reboots while other namespaces persist.
     let mut keys = String::new();
-    let mut it: esp_idf_sys::nvs_iterator_t = core::ptr::null_mut();
-    let mut res = esp_idf_sys::nvs_entry_find(
-        c"nvs".as_ptr(),
-        core::ptr::null(),
-        esp_idf_sys::nvs_type_t_NVS_TYPE_ANY,
-        &mut it,
-    );
-    while res == esp_idf_sys::ESP_OK && !it.is_null() {
-        let mut info = esp_idf_sys::nvs_entry_info_t::default();
-        esp_idf_sys::nvs_entry_info(it, &mut info);
-        let ns = core::ffi::CStr::from_ptr(info.namespace_name.as_ptr()).to_string_lossy();
-        let k = core::ffi::CStr::from_ptr(info.key.as_ptr()).to_string_lossy();
-        if !keys.is_empty() {
-            keys.push(',');
+    if deep {
+        let mut it: esp_idf_sys::nvs_iterator_t = core::ptr::null_mut();
+        let mut res = esp_idf_sys::nvs_entry_find(
+            c"nvs".as_ptr(),
+            core::ptr::null(),
+            esp_idf_sys::nvs_type_t_NVS_TYPE_ANY,
+            &mut it,
+        );
+        while res == esp_idf_sys::ESP_OK && !it.is_null() {
+            let mut info = esp_idf_sys::nvs_entry_info_t::default();
+            esp_idf_sys::nvs_entry_info(it, &mut info);
+            let ns = core::ffi::CStr::from_ptr(info.namespace_name.as_ptr()).to_string_lossy();
+            let k = core::ffi::CStr::from_ptr(info.key.as_ptr()).to_string_lossy();
+            if !keys.is_empty() {
+                keys.push(',');
+            }
+            keys.push_str(&format!("{ns}.{k}:{}", info.type_));
+            res = esp_idf_sys::nvs_entry_next(&mut it);
         }
-        keys.push_str(&format!("{ns}.{k}:{}", info.type_));
-        res = esp_idf_sys::nvs_entry_next(&mut it);
-    }
-    if !it.is_null() {
-        esp_idf_sys::nvs_release_iterator(it);
+        if !it.is_null() {
+            esp_idf_sys::nvs_release_iterator(it);
+        }
     }
     // SPIFFS contents — file persistence is where drum kit/pats/samples live.
     // A 32-byte hex head of each .bin distinguishes "file absent" from
     // "file holds old/default content" without a console.
     let mut files = String::new();
-    if let Ok(rd) = std::fs::read_dir("/spiffs") {
-        for ent in rd.flatten() {
-            let n = ent.file_name().to_string_lossy().to_string();
-            let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
-            if !files.is_empty() {
-                files.push(',');
-            }
-            files.push_str(&format!("{n}:{sz}"));
-            if n.ends_with(".bin") {
-                if let Ok(mut f) = std::fs::File::open(ent.path()) {
-                    use std::io::{Read, Seek, SeekFrom};
-                    let mut head = [0u8; 96];
-                    if let Ok(nrd) = f.read(&mut head) {
-                        files.push_str("|");
-                        for b in &head[..nrd] {
-                            files.push_str(&format!("{b:02x}"));
-                        }
-                    }
-                    if sz > 96 {
-                        let mut tail = [0u8; 16];
-                        if f.seek(SeekFrom::End(-16)).is_ok() && f.read(&mut tail).is_ok() {
-                            files.push_str("~");
-                            for b in &tail {
+    if deep {
+        if let Ok(rd) = std::fs::read_dir("/spiffs") {
+            for ent in rd.flatten() {
+                let n = ent.file_name().to_string_lossy().to_string();
+                let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if !files.is_empty() {
+                    files.push(',');
+                }
+                files.push_str(&format!("{n}:{sz}"));
+                if n.ends_with(".bin") {
+                    if let Ok(mut f) = std::fs::File::open(ent.path()) {
+                        use std::io::{Read, Seek, SeekFrom};
+                        let mut head = [0u8; 96];
+                        if let Ok(nrd) = f.read(&mut head) {
+                            files.push_str("|");
+                            for b in &head[..nrd] {
                                 files.push_str(&format!("{b:02x}"));
+                            }
+                        }
+                        if sz > 96 {
+                            let mut tail = [0u8; 16];
+                            if f.seek(SeekFrom::End(-16)).is_ok() && f.read(&mut tail).is_ok() {
+                                files.push_str("~");
+                                for b in &tail {
+                                    files.push_str(&format!("{b:02x}"));
+                                }
                             }
                         }
                     }
