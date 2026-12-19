@@ -45,9 +45,13 @@ static APP: OnceLock<&'static WebApp> = OnceLock::new();
 /// SoftAP name, and a handler for app-specific `k=`/`v=` query commands.
 /// Register once at boot via `init_app` before `start`.
 pub struct WebApp {
-    /// SoftAP SSID (e.g. "rinsynth-esp32"). The mDNS hostname stays
-    /// `rustinsynth` across firmwares so the same bookmark always works.
+    /// SoftAP SSID (e.g. "rinsynth-esp32").
     pub ap_ssid: &'static str,
+    /// mDNS hostname → `<name>.local` (e.g. "rindrum" → rindrum.local).
+    /// Per-device so several RustInSynth boxes can sit on one LAN; a
+    /// `<name>-<mac>` delegate alias is also registered as a guaranteed-
+    /// unique fallback. `None` → "rustinsynth" (legacy single-device).
+    pub hostname: Option<&'static str>,
     /// HTML page served at `GET /`.
     pub index_html: &'static str,
     /// Handles one `;`-separated query segment the shared stack doesn't own
@@ -984,6 +988,11 @@ unsafe extern "C" fn asset_get(req: *mut httpd_req_t) -> esp_err_t {
             c"application/javascript".as_ptr(),
             include_bytes!("../assets/shell.js").as_slice(),
         )
+    } else if uri.starts_with("/recorder.js") {
+        (
+            c"application/javascript".as_ptr(),
+            include_bytes!("../assets/recorder.js").as_slice(),
+        )
     } else {
         let logo = app()
             .and_then(|a| a.logo_svg)
@@ -1070,16 +1079,26 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
 
     start_captive_dns();
 
-    // mDNS: rustinsynth.local resolves on the SoftAP AND on the home LAN
+    // mDNS: <hostname>.local resolves on the SoftAP AND on the home LAN
     // once STA credentials connect — the captive DNS answers that name on
     // the AP anyway; this is what matters on a real LAN, where the plain
     // DNS responder is never reached. mdns attaches to both netifs and
     // re-announces when addresses change.
     #[cfg(esp_idf_comp_espressif__mdns_enabled)]
     unsafe {
+        let base = app().and_then(|a| a.hostname).unwrap_or("rustinsynth");
+        let base_c = CString::new(base).unwrap_or_default();
         let _ = mdns_init();
-        let _ = mdns_hostname_set(c"rustinsynth".as_ptr());
-        let _ = mdns_instance_name_set(c"Rust In Synth".as_ptr());
+        let _ = mdns_hostname_set(base_c.as_ptr());
+        let _ = mdns_instance_name_set(base_c.as_ptr());
+        // Guaranteed-unique alias for same-model duplicates on one LAN:
+        // rindrum-a3f2.local always reaches THIS box even when another
+        // rindrum.local exists (mDNS has no auto-rename in esp-idf).
+        let mut mac = [0u8; 6];
+        esp_read_mac(mac.as_mut_ptr(), esp_mac_type_t_ESP_MAC_WIFI_STA);
+        let uniq = format!("{base}-{:02x}{:02x}", mac[4], mac[5]);
+        let uniq_c = CString::new(uniq.clone()).unwrap_or_default();
+        let _ = mdns_delegate_hostname_add(uniq_c.as_ptr(), core::ptr::null());
         let _ = mdns_service_add(
             core::ptr::null_mut(),
             c"_http".as_ptr(),
@@ -1088,7 +1107,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             core::ptr::null_mut(),
             0,
         );
-        info!("web: mDNS up as rustinsynth.local (_http._tcp:80)");
+        info!("web: mDNS up as {base}.local + {uniq}.local (_http._tcp:80)");
     }
 
     unsafe {
@@ -1102,7 +1121,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             server_port: 80,
             ctrl_port: 32768,
             max_open_sockets: MAX_HTTPD_SESSIONS as u16,
-            max_uri_handlers: 26,
+            max_uri_handlers: 27,
             max_resp_headers: 8,
             backlog_conn: 5,
             lru_purge_enable: true,
@@ -1197,6 +1216,12 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
             },
             httpd_uri_t {
                 uri: c"/shell.js".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(asset_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/recorder.js".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(asset_get),
                 ..Default::default()
