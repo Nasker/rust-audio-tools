@@ -400,7 +400,10 @@ fn start_captive_dns() {
         .name("captive_dns".into())
         .stack_size(4096)
         .spawn(|| {
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:53") else {
+            // AP netif only — on 0.0.0.0 this also answers unicast DNS on
+            // the home LAN and replies with the unreachable AP address.
+            let bind = std::net::SocketAddr::from((AP_IP, 53));
+            let Ok(sock) = UdpSocket::bind(bind) else {
                 log::warn!("web: could not bind UDP :53 for captive DNS");
                 return;
             };
