@@ -11,8 +11,10 @@ extern "C" {
 /** Called from the TinyUSB task whenever MIDI OUT packets are available. */
 typedef void (*rin_usbd_midi_rx_cb_t)(void);
 
-/** Install TinyUSB as a class-compliant USB-MIDI device on the OTG port. */
-esp_err_t rin_usbd_midi_start(rin_usbd_midi_rx_cb_t rx_cb);
+/** Install TinyUSB as a class-compliant USB-MIDI device on the OTG port.
+ *  `product` names the device in USB descriptors ("RUST IN DRUM" etc.);
+ *  NULL/empty falls back to "RUST IN SYNTH". */
+esp_err_t rin_usbd_midi_start(rin_usbd_midi_rx_cb_t rx_cb, const char *product);
 
 /** True while a host has configured the MIDI interface. */
 bool rin_usbd_midi_mounted(void);

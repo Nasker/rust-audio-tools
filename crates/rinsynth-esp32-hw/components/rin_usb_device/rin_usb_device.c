@@ -29,13 +29,15 @@ static const uint8_t s_midi_cfg_desc[] = {
 };
 
 static char s_serial[13];
+static char s_product[33];
+static char s_midi_name[41];
 
 static const char *s_str_desc[5] = {
     (const char[]){0x09, 0x04}, // 0: English (0x0409)
     "RustInSynth",              // 1: Manufacturer
-    "RustInSynth",              // 2: Product
+    s_product,                  // 2: Product (per-device name)
     s_serial,                   // 3: Serial (chip MAC)
-    "RustInSynth MIDI",         // 4: MIDI interface
+    s_midi_name,                // 4: MIDI interface ("<product> MIDI")
 };
 
 static rin_usbd_midi_rx_cb_t s_rx_cb;
@@ -53,12 +55,15 @@ void tud_midi_rx_cb(uint8_t itf)
     }
 }
 
-esp_err_t rin_usbd_midi_start(rin_usbd_midi_rx_cb_t rx_cb)
+esp_err_t rin_usbd_midi_start(rin_usbd_midi_rx_cb_t rx_cb, const char *product)
 {
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(s_serial, sizeof(s_serial), "%02X%02X%02X%02X%02X%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    const char *name = (product && product[0]) ? product : "RUST IN SYNTH";
+    snprintf(s_product, sizeof(s_product), "%s", name);
+    snprintf(s_midi_name, sizeof(s_midi_name), "%s MIDI", name);
     s_rx_cb = rx_cb;
 
     tinyusb_config_t cfg = {

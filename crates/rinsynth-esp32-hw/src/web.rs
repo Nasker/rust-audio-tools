@@ -76,13 +76,19 @@ pub struct WebApp {
     /// Optional per-device SVG served at `GET /logo.svg`. `None` falls back
     /// to the shared `RUST IN SYNTH` logo in `assets/logo.svg`.
     pub logo_svg: Option<&'static [u8]>,
+    /// USB-MIDI product/interface string when the OTG port runs in Device
+    /// role ("RUST IN DRUM" shows as the port name in a DAW).
+    /// `None` → "RUST IN SYNTH".
+    pub usb_name: Option<&'static str>,
 }
 
 pub fn init_app(app: &'static WebApp) {
     let _ = APP.set(app);
 }
 
-fn app() -> Option<&'static WebApp> {
+/// The registered app descriptor — also read by `usb_device_midi` for the
+/// per-device USB product name.
+pub fn app() -> Option<&'static WebApp> {
     APP.get().copied()
 }
 
@@ -1004,6 +1010,30 @@ unsafe extern "C" fn asset_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+/// Flips true once the SPIFFS mount attempt returns — success or failure.
+/// On a fresh chip, `format_if_mount_failed` formats ~9 MB inside that
+/// call: ~30 s of flash-block erases, each suspending the shared octal
+/// bus. The audio task waits on this so first-boot silence is clean
+/// instead of a stalled render.
+static STORAGE_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn storage_ready() -> bool {
+    STORAGE_READY.load(Ordering::Relaxed)
+}
+
+/// Block until the mount/format completes or `timeout` passes — the bound
+/// keeps a permanently-broken mount from ever muting the device.
+pub fn wait_storage_ready(timeout: std::time::Duration) -> bool {
+    let deadline = unsafe { esp_timer_get_time() } + timeout.as_micros() as i64;
+    while !storage_ready() {
+        if unsafe { esp_timer_get_time() } >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    true
+}
+
 /// Start the SoftAP (+ optional STA) + Captive DNS + HTTP/WS server on Core 0.
 /// Mount the `storage` SPIFFS partition at `/spiffs` if the table has one —
 /// firmwares use it for payload persistence (drum sample slots). Absent or
@@ -1022,6 +1052,7 @@ fn mount_spiffs() {
             e => log::warn!("spiffs: mount failed ({e}) — persistence off"),
         }
     }
+    STORAGE_READY.store(true, Ordering::Release);
 }
 
 pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
