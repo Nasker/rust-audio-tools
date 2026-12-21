@@ -35,7 +35,7 @@ impl Default for BlockRenderer {
 }
 
 impl BlockRenderer {
-    /// Generate 256 full-rate or 128 half-rate samples; update the pre-conversion peak.
+    /// Generate `FRAMES` full-rate or `FRAMES / 2` half-rate samples and update the peak.
     /// Half-rate samples are staged until `interpolate` is called.
     /// `next` is the engine's `next_sample_stereo` — kept as a closure so this
     /// renderer stays engine-agnostic across firmwares.

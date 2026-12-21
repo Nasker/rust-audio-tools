@@ -20,8 +20,8 @@ const MOD_DEPTH: f32 = 1.0;
 /// advance per sample via `env_step`, but Attack→Decay→Sustain→Idle
 /// transitions are only checked once per chunk (~1.45 ms — the same
 /// control-rate trick as the subtractive engine's CONTROL_DIV). Events and
-/// params apply at chunk boundaries; the firmware drains events once per
-/// 256-frame block and 256 % 64 == 0, so no latency is added there.
+/// params apply at chunk boundaries; the firmware's output blocks are
+/// a multiple of 64 frames, so no latency is added there.
 const CHUNK: usize = 64;
 
 /// Voice pool is an INLINE array — same rule as the subtractive engine:

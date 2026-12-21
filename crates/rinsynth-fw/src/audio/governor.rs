@@ -3,10 +3,12 @@
 //! Timing is DSP render time in microseconds, not total block production time.
 //! The caller applies cap changes and performs musical voice shedding.
 
-use super::{BLOCK_US, MAX_VOICES};
+use super::{BLOCKS_PER_SEC, BLOCK_US, MAX_VOICES};
 
-/// Blocks (~5.8 ms each) before overload may reduce polyphony during startup.
-pub const WARMUP_BLOCKS: u32 = 1_720;
+/// Blocks before overload may reduce polyphony during startup (~10 s).
+pub const WARMUP_BLOCKS: u32 = BLOCKS_PER_SEC * 10;
+/// On-time blocks required before a restore decision (~2 s).
+pub const COOL_BLOCKS: u32 = BLOCKS_PER_SEC * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -74,7 +76,7 @@ impl Governor {
             if self.cap < ceiling {
                 self.cool += 1;
                 self.cool_max = self.cool_max.max(dt);
-                if self.cool >= 344 {
+                if self.cool >= COOL_BLOCKS {
                     let worst_us = self.cool_max;
                     let restore = worst_us < BLOCK_US * 3 / 4 && self.late_hist.count_ones() < 4;
                     self.cool = 0;
@@ -128,28 +130,28 @@ mod tests {
         let mut g = Governor::default();
         for i in 0..60 {
             assert_eq!(
-                g.observe(WARMUP_BLOCKS + i, if i % 4 == 0 { 6000 } else { 1000 }, 6),
+                g.observe(WARMUP_BLOCKS + i, if i % 4 == 0 { BLOCK_US + 1 } else { 1000 }, 6),
                 Decision::Unchanged
             );
         }
-        assert_eq!(g.observe(WARMUP_BLOCKS + 60, 6000, 6), Decision::Shed);
+        assert_eq!(g.observe(WARMUP_BLOCKS + 60, BLOCK_US + 1, 6), Decision::Shed);
     }
 
     #[test]
-    fn recovery_requires_344_clean_blocks_and_strict_margin() {
+    fn recovery_requires_cooldown_and_strict_margin() {
         let mut g = Governor::default();
         g.observe(0, 1000, 3);
-        for i in 0..343 {
+        for i in 0..(COOL_BLOCKS - 1) {
             g.observe(i + 1, 1000, 6);
         }
         assert_eq!(g.cap(), 3);
         assert_eq!(
-            g.observe(344, 1000, 6),
+            g.observe(COOL_BLOCKS, 1000, 6),
             Decision::Restored { worst_us: 1000 }
         );
         assert_eq!(g.cap(), 4);
-        for i in 0..344 {
-            g.observe(i + 345, BLOCK_US * 3 / 4, 6);
+        for i in 0..COOL_BLOCKS {
+            g.observe(i + COOL_BLOCKS + 1, BLOCK_US * 3 / 4, 6);
         }
         assert_eq!(g.cap(), 4);
     }
@@ -180,13 +182,13 @@ mod tests {
         g.observe(2, 1000, 3);
         assert_eq!(g.cap(), 3);
         // Restore never exceeds the pool max either.
-        for i in 0..344 {
+        for i in 0..COOL_BLOCKS {
             g.observe(i + 3, 1000, 8);
         }
         assert_eq!(g.cap(), 4);
         for i in 0..7 {
-            for j in 0..344 {
-                g.observe(347 + i * 344 + j, 1000, 8);
+            for j in 0..COOL_BLOCKS {
+                g.observe(3 + (i + 1) * COOL_BLOCKS + j, 1000, 8);
             }
         }
         assert_eq!(g.cap(), 8);
