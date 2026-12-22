@@ -5,8 +5,9 @@
 //! value actually changed (the cutoff map and coefficient update both pay
 //! a transcendent on Xtensa).
 
+use std::f32::consts::PI;
+
 use rinsynth_dsp::effects::Distortion;
-use rinsynth_dsp::filter::{Filter, FilterMode, SVFilter};
 use rinsynth_model::effects::DistortionType;
 use rinsynth_model::types::{SampleRate, StereoSample};
 
@@ -31,15 +32,6 @@ impl FMode {
             3 => FMode::BandPass,
             4 => FMode::Notch,
             _ => FMode::Off,
-        }
-    }
-
-    fn to_filter(self) -> FilterMode {
-        match self {
-            FMode::LowPass => FilterMode::LowPass,
-            FMode::HighPass => FilterMode::HighPass,
-            FMode::BandPass => FilterMode::BandPass,
-            _ => FilterMode::Notch,
         }
     }
 }
@@ -77,14 +69,105 @@ impl DType {
     }
 }
 
-/// Cutoff map: 0..1 → 60 Hz..16 kHz exponential.
-fn cutoff_hz(v: f32) -> f32 {
-    60.0 * (16000.0f32 / 60.0).powf(v.clamp(0.0, 1.0))
+#[derive(Clone, Copy)]
+struct FilterCoefficients {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    k: f32,
+    in_gain: f32,
+}
+
+impl FilterCoefficients {
+    fn new(cutoff: f32, reso: f32, sample_rate: SampleRate) -> Self {
+        let fs = sample_rate.max(1) as f32;
+        let max_fc = fs * 0.42;
+        let fc = (30.0 * (18500.0f32 / 30.0).powf(cutoff.clamp(0.0, 1.0)))
+            .clamp(25.0_f32.min(max_fc), max_fc);
+        let (sw, cw) = (PI * fc / fs).sin_cos();
+        let g = (sw / cw.max(1e-4)).min(10.0);
+        let r = reso.clamp(0.0, 1.0);
+        let k = 1.414_213_5 - 1.334_213_5 * r;
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        Self {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+            in_gain: 1.0 / (1.0 + 0.65 * r * r),
+        }
+    }
+
+    #[inline]
+    fn slew(&mut self, target: &Self) {
+        const SLEW: f32 = 0.02;
+        self.a1 += SLEW * (target.a1 - self.a1);
+        self.a2 += SLEW * (target.a2 - self.a2);
+        self.a3 += SLEW * (target.a3 - self.a3);
+        self.k += SLEW * (target.k - self.k);
+        self.in_gain += SLEW * (target.in_gain - self.in_gain);
+    }
+}
+
+/// Mono Zavalishin TPT state-variable filter.
+struct StripFilter {
+    coeffs: FilterCoefficients,
+    target: FilterCoefficients,
+    mode: FMode,
+    ic1: f32,
+    ic2: f32,
+}
+
+impl StripFilter {
+    fn new(sample_rate: SampleRate) -> Self {
+        let coeffs = FilterCoefficients::new(1.0, 0.0, sample_rate);
+        Self {
+            coeffs,
+            target: coeffs,
+            mode: FMode::Off,
+            ic1: 0.0,
+            ic2: 0.0,
+        }
+    }
+
+    fn reset(&mut self, mode: FMode) {
+        self.mode = mode;
+        self.coeffs = self.target;
+        self.ic1 = 0.0;
+        self.ic2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        self.coeffs.slew(&self.target);
+        let c = &self.coeffs;
+        let xin = x * c.in_gain;
+        let v3 = (xin + 1e-19) - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        let mut ic1 = 2.0 * v1 - self.ic1;
+        let abs_ic1 = ic1.abs();
+        if abs_ic1 > 0.85 {
+            let u = ((abs_ic1 - 0.85) * (1.0 / 0.85)).min(1.0);
+            let sat = 0.85 + 0.85 * u * (1.0 - 0.333_333_34 * u * u);
+            ic1 = ic1.signum() * sat;
+        }
+        self.ic1 = ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        match self.mode {
+            FMode::Off => x,
+            FMode::LowPass => v2,
+            FMode::BandPass => v1,
+            FMode::HighPass => xin - c.k * v1 - v2,
+            FMode::Notch => xin - c.k * v1,
+        }
+    }
 }
 
 pub struct ChannelStrip {
     sr: SampleRate,
-    filter: SVFilter,
+    filter: StripFilter,
     dist: Distortion,
     /// Last synced strip params — setters only rerun on change.
     syncd: (u8, u32, u32, u8, u32, u32),
@@ -94,14 +177,14 @@ impl ChannelStrip {
     pub fn new(sample_rate: SampleRate) -> Self {
         Self {
             sr: sample_rate,
-            filter: SVFilter::new(cutoff_hz(1.0), 0.0, sample_rate),
+            filter: StripFilter::new(sample_rate),
             dist: Distortion::new(),
-            syncd: (u8::MAX, 0, 0, u8::MAX, 0, 0),
+            syncd: (u8::MAX, 1.0_f32.to_bits(), 0, u8::MAX, 0, 0),
         }
     }
 
     /// Push param changes into the two stages; ~free when nothing moved.
-    /// A mode change rebuilds the filter so stale state can't pop.
+    /// A mode change resets the integrators and snaps to the target coefficients.
     pub fn sync(&mut self, p: &PartParams) {
         let key = (
             p.fmode,
@@ -114,15 +197,11 @@ impl ChannelStrip {
         if key == self.syncd {
             return;
         }
-        if key.0 != self.syncd.0 {
-            self.filter = SVFilter::new(cutoff_hz(p.fcut), p.fres, self.sr);
-            if p.fmode > 0 {
-                self.filter.set_mode(FMode::from_u8(p.fmode).to_filter());
-            }
-        }
         if key.1 != self.syncd.1 || key.2 != self.syncd.2 {
-            self.filter.set_cutoff(cutoff_hz(p.fcut));
-            self.filter.set_resonance(p.fres);
+            self.filter.target = FilterCoefficients::new(p.fcut, p.fres, self.sr);
+        }
+        if key.0 != self.syncd.0 {
+            self.filter.reset(FMode::from_u8(p.fmode));
         }
         if key.3 != self.syncd.3 && p.dtype > 0 {
             self.dist.set_type(DType::from_u8(p.dtype).to_distortion());
@@ -134,6 +213,10 @@ impl ChannelStrip {
             self.dist.set_mix(p.dmix);
         }
         self.syncd = key;
+    }
+
+    pub(crate) fn invalidate_filter_mode(&mut self) {
+        self.syncd.0 = u8::MAX;
     }
 
     /// True when either stage would alter the signal — lets the render

@@ -54,7 +54,7 @@ fn lowpass_darkens_hat() {
     let bright = render(&mut e, 2048);
     let mut e = DrumEngine::new(44100);
     e.set_part_param(Part::Ch, PartParam::FMode, 1.0); // LP
-    e.set_part_param(Part::Ch, PartParam::FCut, 0.35); // ~1 kHz
+    e.set_part_param(Part::Ch, PartParam::FCut, 0.35); // ~285 Hz
     e.trigger(Part::Ch, 127);
     let dark = render(&mut e, 2048);
     assert!(
@@ -64,6 +64,63 @@ fn lowpass_darkens_hat() {
         centroid(&bright)
     );
     assert!(rms(&dark) > rms(&bright) * 0.02, "filter shouldn't fully silence the hit");
+}
+
+#[test]
+fn lowpass_open_preserves_highs() {
+    let mut bypass = DrumEngine::new(44100);
+    let mut filtered = DrumEngine::new(44100);
+    // The synthesized hat concentrates power above 18.5 kHz. An in-band
+    // hat fixture measures the open strip's passband, not its stopband.
+    let hat: Vec<_> = (0..2048)
+        .map(|i| {
+            [128, 200, 280, 358]
+                .iter()
+                .map(|bin| (std::f32::consts::TAU * (bin * i) as f32 / 1024.0).sin() * 0.2)
+                .sum()
+        })
+        .collect();
+    for e in [&mut bypass, &mut filtered] {
+        e.load_sample(Part::Ch, &hat);
+        e.set_engine(Part::Ch, EngineKind::Sample);
+        e.set_part_param(Part::Ch, PartParam::Tone, 0.0);
+        e.set_part_param(Part::Ch, PartParam::Decay, 1.0);
+    }
+    filtered.set_part_param(Part::Ch, PartParam::FMode, FMode::LowPass as u8 as f32);
+    filtered.set_part_param(Part::Ch, PartParam::FCut, 1.0);
+    filtered.set_part_param(Part::Ch, PartParam::FRes, 0.0);
+    bypass.trigger(Part::Ch, 127);
+    filtered.trigger(Part::Ch, 127);
+
+    let dry = centroid(&render(&mut bypass, 1024));
+    let open = centroid(&render(&mut filtered, 1024));
+    assert!(
+        open >= dry * 0.85,
+        "open LP lost highs: {open:.1} vs {dry:.1}"
+    );
+}
+
+#[test]
+fn highpass_and_resonance_stay_bounded() {
+    let mut bypass = DrumEngine::new(44100);
+    let mut highpass = DrumEngine::new(44100);
+    highpass.set_part_param(Part::Bd, PartParam::FMode, FMode::HighPass as u8 as f32);
+    highpass.set_part_param(Part::Bd, PartParam::FCut, 0.36);
+    bypass.trigger(Part::Bd, 127);
+    highpass.trigger(Part::Bd, 127);
+
+    let dry = centroid(&render(&mut bypass, 1024));
+    let high = centroid(&render(&mut highpass, 1024));
+    assert!(high > dry, "HP did not brighten kick: {high:.1} vs {dry:.1}");
+
+    let mut resonant = DrumEngine::new(44100);
+    resonant.set_part_param(Part::Bd, PartParam::FMode, FMode::LowPass as u8 as f32);
+    resonant.set_part_param(Part::Bd, PartParam::FCut, 0.12);
+    resonant.set_part_param(Part::Bd, PartParam::FRes, 0.95);
+    resonant.trigger(Part::Bd, 127);
+    let out = render(&mut resonant, 4096);
+    assert!(out.iter().all(|s| s.left.abs() <= 1.0 && s.right.abs() <= 1.0));
+    assert!(rms(&out) > 0.05, "resonant LP went silent");
 }
 
 #[test]

@@ -218,6 +218,43 @@ fn master_drive_clips_softly() {
 }
 
 #[test]
+fn master_bus_preserves_stereo_image_under_limiting() {
+    let make_bus = |loud_left| {
+        let mut e = DrumEngine::new(SR);
+        e.set_drive(0.85);
+        for (part, pan, sample) in [(Part::Cb, 1.0, -0.035), (Part::Rs, 0.0, -1.0)] {
+            e.load_sample(part, &[sample; 1024]);
+            e.set_engine(part, EngineKind::Sample);
+            e.set_part_param(part, PartParam::Pan, pan);
+            e.set_part_param(part, PartParam::Level, 1.0);
+            e.set_part_param(part, PartParam::Tone, 0.0);
+            e.set_part_param(part, PartParam::Decay, 1.0);
+            if part == Part::Cb || loud_left {
+                e.trigger(part, 127);
+            }
+        }
+        e
+    };
+    let mut linked = make_bus(true);
+    let mut quiet_right_only = make_bus(false);
+    let out = render(&mut linked, 512);
+    let reference = render(&mut quiet_right_only, 512);
+    assert!(out.iter().all(|s| s.left.abs() <= 1.0 && s.right.abs() <= 1.0));
+
+    let left: f32 = out[256..].iter().map(|s| s.left.abs()).sum();
+    let right: f32 = out[256..].iter().map(|s| s.right.abs()).sum();
+    let reference_right: f32 = reference[256..].iter().map(|s| s.right.abs()).sum();
+    assert!(
+        left > right * 5.0,
+        "hard-panned signal lost separation: {left} vs {right}"
+    );
+    assert!(
+        right > 0.0 && right < reference_right * 0.97,
+        "right channel did not follow the left channel's gain reduction: {right} vs {reference_right}"
+    );
+}
+
+#[test]
 fn midi_note_map_hits_all_parts() {
     let mut hit = [false; 12];
     for note in 0..128u8 {

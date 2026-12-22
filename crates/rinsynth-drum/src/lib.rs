@@ -2,9 +2,9 @@
 //!
 //! 12 mono parts, each either a synthesized model or a loaded sample, into
 //! a stereo mixer with per-part level/pan/send → a 3-slot serial send-FX
-//! chain → master drive + soft clip. An internal sample-accurate step
-//! sequencer (8 patterns × 16 steps, swing, internal BPM or 24 PPQN MIDI
-//! clock) triggers parts inside the render loop.
+//! chain → master tube saturation + stereo-linked limiting. An internal
+//! sample-accurate step sequencer (8 patterns × 16 steps, swing, internal
+//! BPM or 24 PPQN MIDI clock) triggers parts inside the render loop.
 //!
 //! Choke groups: closed/open hats are one physical cymbal — they cut each
 //! other. Everything else overlaps freely.
@@ -16,6 +16,7 @@ mod sample;
 mod sequencer;
 mod strip;
 
+use rinsynth_dsp::embedded::soft_clip;
 use rinsynth_model::types::{SampleRate, StereoSample};
 
 pub use fx::FxKind;
@@ -26,8 +27,7 @@ pub use strip::{ChannelStrip, DType, FMode};
 
 use models::{Bell, Clap, Cymbal, DrumVoice, Hat, Kick, Rim, Ride, Snare, Tom};
 
-/// Largest block `process_block` handles; the firmware renders 256-frame
-/// blocks, this leaves headroom for host experiments.
+/// Scratch capacity per internal render chunk; the firmware uses smaller blocks.
 const MAX_BLOCK: usize = 512;
 
 /// The classic lineup, in part order. BD SD LT MT HT CH OH CY RD CP RS CB.
@@ -289,6 +289,79 @@ struct PartSlot {
     strip: strip::ChannelStrip,
 }
 
+struct TubeDrive {
+    pre: f32,
+    bias: f32,
+    dc: f32,
+    comp: f32,
+}
+
+impl TubeDrive {
+    #[inline]
+    fn saturate(&self, x: f32) -> f32 {
+        (fast_tanh(x * self.pre + self.bias) - self.dc) * self.comp
+    }
+}
+
+#[inline]
+fn fast_tanh(y: f32) -> f32 {
+    if y.abs() > 3.0 {
+        y.signum()
+    } else {
+        let y2 = y * y;
+        y * (27.0 + y2) / (27.0 + 9.0 * y2)
+    }
+}
+
+struct MasterBus {
+    env: f32,
+    atk: f32,
+    rel: f32,
+}
+
+impl MasterBus {
+    fn new(sample_rate: SampleRate) -> Self {
+        let sr = sample_rate as f32;
+        Self {
+            env: 0.0,
+            atk: 1.0 - (-1.0 / (0.0005 * sr)).exp(),
+            rel: 1.0 - (-1.0 / (0.065 * sr)).exp(),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, s: StereoSample, tube: Option<&TubeDrive>, makeup: f32) -> StereoSample {
+        let (mut l, mut r) = (s.left, s.right);
+        if let Some(tube) = tube {
+            l = tube.saturate(l);
+            r = tube.saturate(r);
+        }
+        l *= makeup;
+        r *= makeup;
+
+        let pk = l.abs().max(r.abs());
+        let response = if pk > self.env { self.atk } else { self.rel };
+        self.env += response * (pk - self.env);
+
+        const KNEE_LO: f32 = 0.74;
+        const KNEE_HI: f32 = 0.94;
+        const CEILING: f32 = 0.84;
+        let gain = if self.env <= KNEE_LO {
+            if self.env < 1e-20 {
+                self.env = 0.0;
+            }
+            1.0
+        } else if self.env < KNEE_HI {
+            let t = (self.env - KNEE_LO) * 5.0;
+            let out = KNEE_LO + (0.20 - 0.10 * t) * t;
+            out / self.env
+        } else {
+            CEILING / self.env
+        };
+        StereoSample::new(soft_clip(l * gain), soft_clip(r * gain))
+    }
+}
+
 /// The whole machine: parts + mixer + send FX + sequencer.
 ///
 /// Parts are inline, not a Vec: a heap array lands in PSRAM on the target
@@ -299,7 +372,8 @@ pub struct DrumEngine {
     parts: [PartSlot; PART_COUNT],
     pub seq: Sequencer,
     send_fx: fx::SendFx,
-    /// Pre-clip master gain; 1.0 = unity, higher = driven.
+    master_bus: MasterBus,
+    /// Kit-blob drive encoding: 1.0 = clean, 6.0 = maximum drive.
     drive: f32,
 }
 
@@ -319,6 +393,7 @@ impl DrumEngine {
             }),
             seq: Sequencer::new(sample_rate),
             send_fx: fx::SendFx::new(sample_rate),
+            master_bus: MasterBus::new(sample_rate),
             drive: 1.0,
         }
     }
@@ -366,14 +441,19 @@ impl DrumEngine {
     /// Bulk-assign a part's params (kit restore) — same clamps as the
     /// individual setters.
     pub fn set_params(&mut self, part: Part, p: PartParams) {
-        let q = &mut self.parts[part as usize].params;
+        let slot = &mut self.parts[part as usize];
+        let q = &mut slot.params;
         q.tune = p.tune.clamp(0.0, 1.0);
         q.decay = p.decay.clamp(0.0, 1.0);
         q.tone = p.tone.clamp(0.0, 1.0);
         q.level = p.level.clamp(0.0, 1.0);
         q.pan = p.pan.clamp(0.0, 1.0);
         q.send = p.send.clamp(0.0, 1.0);
-        q.fmode = p.fmode % 5;
+        let fmode = p.fmode % 5;
+        if q.fmode != fmode {
+            q.fmode = fmode;
+            slot.strip.invalidate_filter_mode();
+        }
         q.fcut = p.fcut.clamp(0.0, 1.0);
         q.fres = p.fres.clamp(0.0, 1.0);
         q.dtype = p.dtype % 5;
@@ -382,7 +462,8 @@ impl DrumEngine {
     }
 
     pub fn set_part_param(&mut self, part: Part, param: PartParam, v: f32) {
-        let p = &mut self.parts[part as usize].params;
+        let slot = &mut self.parts[part as usize];
+        let p = &mut slot.params;
         match param {
             PartParam::Tune => p.tune = v.clamp(0.0, 1.0),
             PartParam::Decay => p.decay = v.clamp(0.0, 1.0),
@@ -390,7 +471,13 @@ impl DrumEngine {
             PartParam::Level => p.level = v.clamp(0.0, 1.0),
             PartParam::Pan => p.pan = v.clamp(0.0, 1.0),
             PartParam::Send => p.send = v.clamp(0.0, 1.0),
-            PartParam::FMode => p.fmode = v as u8 % 5,
+            PartParam::FMode => {
+                let fmode = v as u8 % 5;
+                if p.fmode != fmode {
+                    p.fmode = fmode;
+                    slot.strip.invalidate_filter_mode();
+                }
+            }
             PartParam::FCut => p.fcut = v.clamp(0.0, 1.0),
             PartParam::FRes => p.fres = v.clamp(0.0, 1.0),
             PartParam::DType => p.dtype = v as u8 % 5,
@@ -423,12 +510,12 @@ impl DrumEngine {
 
     // -- master / FX ----------------------------------------------------
 
-    /// Master drive into the output soft clip (0..1 → 1..6x pre-gain).
+    /// Normalized master drive (0..1), stored in the kit's 1..6 encoding.
     pub fn set_drive(&mut self, v: f32) {
         self.drive = 1.0 + v.clamp(0.0, 1.0) * 5.0;
     }
 
-    /// Raw pre-gain multiplier (1.0 = unity) — for persistence round-trips.
+    /// Raw drive encoding (1.0 = clean) for persistence round-trips.
     pub fn drive(&self) -> f32 {
         self.drive
     }
@@ -513,6 +600,17 @@ impl DrumEngine {
     /// Render a block, firing sequencer steps at their exact sample offset.
     /// `out` is overwritten with dry mix + post-FX send return.
     pub fn process_block(&mut self, out: &mut [StereoSample]) {
+        let d = ((self.drive - 1.0) / 5.0).clamp(0.0, 1.0);
+        let tube = (d > 0.001).then(|| {
+            let bias = 0.08 * d;
+            TubeDrive {
+                pre: 1.0 + 3.5 * d * d,
+                bias,
+                dc: fast_tanh(bias),
+                comp: 1.0 / (1.0 + 1.8 * d * d).sqrt(),
+            }
+        });
+        let makeup = 1.10 + 0.25 * d;
         // Send-bus scratch on the stack — a heap buffer would land in PSRAM
         // and stall every sample write over the octal bus. `out` is chunked
         // to the scratch size; effects are per-sample, so chunk boundaries
@@ -540,10 +638,7 @@ impl DrumEngine {
 
             self.send_fx.process_block(send);
             for (o, w) in chunk.iter_mut().zip(send.iter()) {
-                o.left += w.left;
-                o.right += w.right;
-                o.left = rinsynth_dsp::embedded::soft_clip(o.left * self.drive);
-                o.right = rinsynth_dsp::embedded::soft_clip(o.right * self.drive);
+                *o = self.master_bus.process(*o + *w, tube.as_ref(), makeup);
             }
         }
     }
