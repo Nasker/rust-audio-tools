@@ -101,6 +101,20 @@ impl DelayLine {
         (s1 + frac * (s2 - s1)) * DL_UNSCALE
     }
 
+    #[inline(always)]
+    fn read_fixed<const INTERPOLATE: bool>(&self, delay_int: usize, frac: f32) -> Sample {
+        let i0 = self.write_pos.wrapping_sub(delay_int) & self.mask;
+        // SAFETY: the mask bounds both indices to the power-of-two buffer.
+        let s1 = unsafe { *self.buffer.get_unchecked(i0) } as f32;
+        if INTERPOLATE {
+            let i1 = i0.wrapping_sub(1) & self.mask;
+            let s2 = unsafe { *self.buffer.get_unchecked(i1) } as f32;
+            (s1 + frac * (s2 - s1)) * DL_UNSCALE
+        } else {
+            s1 * DL_UNSCALE
+        }
+    }
+
     fn clear(&mut self) {
         self.buffer.fill(0);
         self.write_pos = 0;
@@ -350,12 +364,20 @@ impl Delay {
     /// the output bit-identical. Two loops so the ping-pong branch
     /// leaves the inner loop.
     ///
-    /// With `param_slew` on, a separate path creeps the applied params
-    /// per sample and reads the tap with interpolation — identical
-    /// write/mix order, so settled output matches the fast path.
+    /// Moving slew targets resolve per sample; settled taps resolve once
+    /// per block and only interpolate if their offset is fractional.
     #[link_section = ".iram1.text"]
     pub fn process_block(&mut self, buf: &mut [StereoSample]) {
-        if self.param_slew {
+        if buf.is_empty() {
+            return;
+        }
+        let settled = !self.param_slew || {
+            let target_ds = (self.delay_time * self.sample_rate as f32).max(1.0);
+            self.delay_samples_eff == target_ds
+                && self.feedback_eff == self.feedback
+                && self.mix_eff == self.mix
+        };
+        if !settled {
             for s in buf.iter_mut() {
                 let (ds, eff_feedback, eff_mix) = self.applied();
                 let delayed_l = self.delay_line_l.read_interpolated(ds);
@@ -374,75 +396,58 @@ impl Delay {
             }
             return;
         }
-        let eff_time = (self.delay_time + self.time_mod).clamp(0.001, 2.0);
-        let eff_feedback = (self.feedback + self.feedback_mod).clamp(0.0, 0.95);
-        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
-        let delay_samples = ((eff_time * self.sample_rate as f32) as usize).max(1);
+        let (ds, eff_feedback, eff_mix) = self.applied();
+        let delay_int = ds as usize;
+        let frac = ds - delay_int as f32;
+        match (self.param_slew && frac != 0.0, self.ping_pong) {
+            (false, false) => {
+                self.process_fixed_tap::<false, false>(buf, delay_int, frac, eff_feedback, eff_mix)
+            }
+            (false, true) => {
+                self.process_fixed_tap::<false, true>(buf, delay_int, frac, eff_feedback, eff_mix)
+            }
+            (true, false) => {
+                self.process_fixed_tap::<true, false>(buf, delay_int, frac, eff_feedback, eff_mix)
+            }
+            (true, true) => {
+                self.process_fixed_tap::<true, true>(buf, delay_int, frac, eff_feedback, eff_mix)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn process_fixed_tap<const INTERPOLATE: bool, const PING_PONG: bool>(
+        &mut self,
+        buf: &mut [StereoSample],
+        delay_int: usize,
+        frac: f32,
+        eff_feedback: f32,
+        eff_mix: f32,
+    ) {
         let dry = 1.0 - eff_mix;
         let dl = &mut self.delay_line_l;
         let dr = &mut self.delay_line_r;
-        // SAFETY (both loops): write_pos and every read index are masked
-        // to < buffer.len() by `& mask`, so unchecked indexing is in-bounds.
-        if self.ping_pong {
-            for s in buf.iter_mut() {
-                let delayed_l = unsafe {
-                    *dl.buffer
-                        .get_unchecked(dl.write_pos.wrapping_sub(delay_samples) & dl.mask)
-                } as f32
-                    * DL_UNSCALE;
-                let delayed_r = unsafe {
-                    *dr.buffer
-                        .get_unchecked(dr.write_pos.wrapping_sub(delay_samples) & dr.mask)
-                } as f32
-                    * DL_UNSCALE;
-                // Ping-pong: L feeds into R, R feeds into L
-                unsafe {
-                    *dl.buffer.get_unchecked_mut(dl.write_pos) = ((s.left
-                        + delayed_r * eff_feedback)
-                        * DL_SCALE)
-                        .clamp(-32768.0, 32767.0) as i16;
-                    *dr.buffer.get_unchecked_mut(dr.write_pos) = ((s.right
-                        + delayed_l * eff_feedback)
-                        * DL_SCALE)
-                        .clamp(-32768.0, 32767.0) as i16;
-                }
-                dl.write_pos = (dl.write_pos + 1) & dl.mask;
-                dr.write_pos = (dr.write_pos + 1) & dr.mask;
-                *s = StereoSample::new(
-                    s.left * dry + delayed_l * eff_mix,
-                    s.right * dry + delayed_r * eff_mix,
-                );
+        for s in buf.iter_mut() {
+            let delayed_l = dl.read_fixed::<INTERPOLATE>(delay_int, frac);
+            let delayed_r = dr.read_fixed::<INTERPOLATE>(delay_int, frac);
+            let (fb_l, fb_r) = if PING_PONG {
+                (delayed_r, delayed_l)
+            } else {
+                (delayed_l, delayed_r)
+            };
+            // SAFETY: write_pos starts at zero and is always masked.
+            unsafe {
+                *dl.buffer.get_unchecked_mut(dl.write_pos) =
+                    ((s.left + fb_l * eff_feedback) * DL_SCALE).clamp(-32768.0, 32767.0) as i16;
+                *dr.buffer.get_unchecked_mut(dr.write_pos) =
+                    ((s.right + fb_r * eff_feedback) * DL_SCALE).clamp(-32768.0, 32767.0) as i16;
             }
-        } else {
-            for s in buf.iter_mut() {
-                let delayed_l = unsafe {
-                    *dl.buffer
-                        .get_unchecked(dl.write_pos.wrapping_sub(delay_samples) & dl.mask)
-                } as f32
-                    * DL_UNSCALE;
-                let delayed_r = unsafe {
-                    *dr.buffer
-                        .get_unchecked(dr.write_pos.wrapping_sub(delay_samples) & dr.mask)
-                } as f32
-                    * DL_UNSCALE;
-                // Standard stereo delay
-                unsafe {
-                    *dl.buffer.get_unchecked_mut(dl.write_pos) = ((s.left
-                        + delayed_l * eff_feedback)
-                        * DL_SCALE)
-                        .clamp(-32768.0, 32767.0) as i16;
-                    *dr.buffer.get_unchecked_mut(dr.write_pos) = ((s.right
-                        + delayed_r * eff_feedback)
-                        * DL_SCALE)
-                        .clamp(-32768.0, 32767.0) as i16;
-                }
-                dl.write_pos = (dl.write_pos + 1) & dl.mask;
-                dr.write_pos = (dr.write_pos + 1) & dr.mask;
-                *s = StereoSample::new(
-                    s.left * dry + delayed_l * eff_mix,
-                    s.right * dry + delayed_r * eff_mix,
-                );
-            }
+            dl.write_pos = (dl.write_pos + 1) & dl.mask;
+            dr.write_pos = (dr.write_pos + 1) & dr.mask;
+            *s = StereoSample::new(
+                s.left * dry + delayed_l * eff_mix,
+                s.right * dry + delayed_r * eff_mix,
+            );
         }
     }
 }
@@ -694,6 +699,73 @@ impl Reverb {
             input.right * (1.0 - eff_mix) + self.wet_r * eff_mix,
         )
     }
+
+    /// Process each half-rate tank filter across a whole chunk before
+    /// moving to the next, keeping the active delay line in cache.
+    #[link_section = ".iram1.text"]
+    pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        const CHUNK: usize = 128;
+        const HALF: usize = CHUNK / 2;
+        let mut in_l = [0.0; HALF];
+        let mut in_r = [0.0; HALF];
+        let mut acc_l = [0.0; HALF];
+        let mut acc_r = [0.0; HALF];
+        let eff_mix = (self.mix + self.mix_mod).clamp(0.0, 1.0);
+        let dry = 1.0 - eff_mix;
+
+        for chunk in buf.chunks_mut(CHUNK) {
+            // If the tank updated on the previous sample, this first
+            // sample reuses its wet value rather than feeding the tank.
+            let mut n_half = 0;
+            for s in chunk.iter().skip(usize::from(self.half_step)).step_by(2) {
+                in_l[n_half] = s.left;
+                in_r[n_half] = s.right;
+                n_half += 1;
+            }
+            let acc_l = &mut acc_l[..n_half];
+            let acc_r = &mut acc_r[..n_half];
+            acc_l.fill(0.0);
+            acc_r.fill(0.0);
+            for comb in &mut self.combs_l {
+                for (acc, &input) in acc_l.iter_mut().zip(&in_l) {
+                    *acc += comb.process(input);
+                }
+            }
+            for comb in &mut self.combs_r {
+                for (acc, &input) in acc_r.iter_mut().zip(&in_r) {
+                    *acc += comb.process(input);
+                }
+            }
+            for (l, r) in acc_l.iter_mut().zip(acc_r.iter_mut()) {
+                *l *= 0.25;
+                *r *= 0.25;
+            }
+            for ap in &mut self.allpasses_l {
+                for acc in acc_l.iter_mut() {
+                    *acc = ap.process(*acc);
+                }
+            }
+            for ap in &mut self.allpasses_r {
+                for acc in acc_r.iter_mut() {
+                    *acc = ap.process(*acc);
+                }
+            }
+
+            let mut k = 0;
+            for s in chunk.iter_mut() {
+                self.half_step = !self.half_step;
+                if self.half_step {
+                    self.wet_l = acc_l[k];
+                    self.wet_r = acc_r[k];
+                    k += 1;
+                }
+                *s = StereoSample::new(
+                    s.left * dry + self.wet_l * eff_mix,
+                    s.right * dry + self.wet_r * eff_mix,
+                );
+            }
+        }
+    }
 }
 
 impl Effect for Reverb {
@@ -927,7 +999,8 @@ impl Chorus {
             let x = p - 0.5;
             4.0 * x * (1.0 - 2.0 * x.abs())
         }
-        let slew = self.param_slew;
+        let slew = self.param_slew
+            && (self.rate_eff != self.rate || self.depth_eff != self.depth || self.mix_eff != self.mix);
         let (rate, depth, mix) = self.applied();
         let eff_rate = if self.rate_mod == 0.0 {
             rate
@@ -1746,6 +1819,108 @@ mod tests {
                 assert_eq!(expect.left, out.left, "pp={ping_pong} sample {i} left");
                 assert_eq!(expect.right, out.right, "pp={ping_pong} sample {i} right");
             }
+        }
+    }
+
+    #[test]
+    fn delay_settled_slew_process_block_matches_process_stereo() {
+        const SR: u32 = 32_768;
+        let input = test_signal(1024);
+        for ping_pong in [false, true] {
+            for (tap, offset) in [(64.0, 0.0), (64.5, 0.0), (64.0, 0.25)] {
+                let mut scalar = Delay::new(SR);
+                let mut block = Delay::new(SR);
+                for d in [&mut scalar, &mut block] {
+                    d.set_delay_time(tap / SR as f32);
+                    d.set_feedback(0.6);
+                    d.set_mix(0.4);
+                    d.set_ping_pong(ping_pong);
+                    d.set_mods(offset / SR as f32, 0.1, -0.1);
+                    d.set_param_slew(true);
+                }
+                let mut actual = input.clone();
+                for chunk in actual.chunks_mut(127) {
+                    block.process_block(chunk);
+                }
+                for (i, (&s, out)) in input.iter().zip(&actual).enumerate() {
+                    let expected = scalar.process_stereo(s);
+                    assert_eq!(
+                        [out.left.to_bits(), out.right.to_bits()],
+                        [expected.left.to_bits(), expected.right.to_bits()],
+                        "pp={ping_pong} tap={tap}+{offset} sample {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reverb_process_block_matches_process_stereo() {
+        let mut input = test_signal(5000);
+        input[0] = StereoSample::new(0.9, -0.25);
+        for warmup in [4096, 4097] {
+            let mut scalar = Reverb::new(44100);
+            let mut block = Reverb::new(44100);
+            for reverb in [&mut scalar, &mut block] {
+                reverb.set_room_size(0.83);
+                reverb.set_damping(0.31);
+                reverb.set_mix(0.67);
+                reverb.set_mix_mod(-0.12);
+                for &s in &input[..warmup] {
+                    reverb.process_stereo(s);
+                }
+            }
+            let mut actual = input.clone();
+            let mut offset = 0;
+            for len in [1, 17, 128, 256, 300].into_iter().cycle() {
+                let end = (offset + len).min(actual.len());
+                block.process_block(&mut actual[offset..end]);
+                for i in offset..end {
+                    let out = actual[i];
+                    let expected = scalar.process_stereo(input[i]);
+                    assert_eq!(
+                        [out.left.to_bits(), out.right.to_bits()],
+                        [expected.left.to_bits(), expected.right.to_bits()],
+                        "warmup={warmup} len={len} sample {i}"
+                    );
+                }
+                offset = end;
+                if offset == actual.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chorus_settled_slew_process_block_matches_process_stereo() {
+        let input = test_signal(4096);
+        for with_mods in [false, true] {
+            let mut scalar = Chorus::new(44100);
+            let mut block = Chorus::new(44100);
+            for chorus in [&mut scalar, &mut block] {
+                chorus.set_rate(1.7);
+                chorus.set_depth(4.2);
+                chorus.set_mix(0.45);
+                if with_mods {
+                    chorus.set_mods(0.3, 0.2, 0.1);
+                }
+                chorus.set_param_slew(true);
+            }
+            let mut actual = input.clone();
+            for chunk in actual.chunks_mut(128) {
+                block.process_block(chunk);
+            }
+            let mut worst = 0.0_f32;
+            for (i, (&s, out)) in input.iter().zip(&actual).enumerate() {
+                let expected = scalar.process_stereo(s);
+                let diff = (out.left - expected.left)
+                    .abs()
+                    .max((out.right - expected.right).abs());
+                assert!(diff <= 1e-5, "mods={with_mods} sample {i} diff {diff}");
+                worst = worst.max(diff);
+            }
+            eprintln!("settled chorus mods={with_mods} worst_diff={worst:.9}");
         }
     }
 

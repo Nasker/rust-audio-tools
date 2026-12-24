@@ -96,6 +96,23 @@ impl Sequencer {
         self.playing
     }
 
+    /// True while step timing follows incoming MIDI clock pulses (24 PPQN)
+    /// rather than the internal BPM clock.
+    pub fn ext_sync(&self) -> bool {
+        self.ext_sync
+    }
+
+    /// The clock source vanished without a Stop byte (cable pulled, master
+    /// clock muted): fall back to the internal clock at the last tracked
+    /// BPM instead of freezing mid-gap. Rearms on the next pulse.
+    pub fn external_clock_lost(&mut self) {
+        self.ext_sync = false;
+        self.pending_fire = false;
+        if self.playing {
+            self.next_in = self.next_in.min(0.0);
+        }
+    }
+
     pub fn step(&self) -> usize {
         self.step
     }
@@ -151,7 +168,9 @@ impl Sequencer {
             }
             Transport::Continue => {
                 self.playing = true;
-                self.pending_fire = self.ext_sync;
+                // Under external sync the *next* pulse resumes the pattern
+                // — firing here would double-hit step 0 out of phase.
+                self.pending_fire = !self.ext_sync;
             }
         }
     }

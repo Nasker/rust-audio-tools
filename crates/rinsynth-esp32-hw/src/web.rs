@@ -702,7 +702,7 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         }
     }
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{},\"nvs\":[{},{},{},{},{},{}],\"nvsse\":{},\"nvsle\":{},\"keys\":\"{}\",\"fs\":\"{}\"}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{},\"iram\":{},\"psram\":{},\"nvs\":[{},{},{},{},{},{}],\"nvsse\":{},\"nvsle\":{},\"keys\":\"{}\",\"fs\":\"{}\"}}",
         avg,
         worst,
         lates,
@@ -715,6 +715,8 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         if pr == usize::MAX { -1i64 } else { pr as i64 },
         control::render_blocks(),
         control::loop_stage(),
+        esp_idf_sys::esp_get_free_internal_heap_size(),
+        esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM),
         nvs_rc,
         nvs.used_entries,
         nvs.free_entries,

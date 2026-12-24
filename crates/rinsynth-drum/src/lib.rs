@@ -19,7 +19,7 @@ mod strip;
 use rinsynth_dsp::embedded::soft_clip;
 use rinsynth_model::types::{SampleRate, StereoSample};
 
-pub use fx::FxKind;
+pub use fx::{FxChain, FxKind};
 pub use sample::SampleVoice;
 pub use sample::MAX_SAMPLES;
 pub use sequencer::{Pattern, Sequencer, StepFires, Transport, PATTERN_COUNT, STEPS};
@@ -121,6 +121,8 @@ pub struct PartParams {
     pub level: f32,
     pub pan: f32,
     pub send: f32,
+    /// Which send-FX slot (0..2) this part's send bus feeds.
+    pub fxdst: u8,
     pub fmode: u8,
     pub fcut: f32,
     pub fres: f32,
@@ -138,6 +140,7 @@ impl Default for PartParams {
             level: 0.8,
             pan: 0.5,
             send: 0.0,
+            fxdst: 0,
             fmode: 0,
             fcut: 1.0,
             fres: 0.0,
@@ -162,6 +165,7 @@ pub enum PartParam {
     Level,
     Pan,
     Send,
+    FxDst,
     FMode,
     FCut,
     FRes,
@@ -179,6 +183,7 @@ impl PartParam {
             "level" | "lvl" => PartParam::Level,
             "pan" => PartParam::Pan,
             "send" => PartParam::Send,
+            "fxdst" | "fxd" => PartParam::FxDst,
             "fmode" => PartParam::FMode,
             "fcut" => PartParam::FCut,
             "fres" => PartParam::FRes,
@@ -330,6 +335,7 @@ impl MasterBus {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
     fn process(&mut self, s: StereoSample, tube: Option<&TubeDrive>, makeup: f32) -> StereoSample {
         let (mut l, mut r) = (s.left, s.right);
         if let Some(tube) = tube {
@@ -372,6 +378,8 @@ pub struct DrumEngine {
     parts: [PartSlot; PART_COUNT],
     pub seq: Sequencer,
     send_fx: fx::SendFx,
+    /// How the three send slots interconnect (serial / parallel / chains).
+    fx_chain: fx::FxChain,
     master_bus: MasterBus,
     /// Kit-blob drive encoding: 1.0 = clean, 6.0 = maximum drive.
     drive: f32,
@@ -393,6 +401,7 @@ impl DrumEngine {
             }),
             seq: Sequencer::new(sample_rate),
             send_fx: fx::SendFx::new(sample_rate),
+            fx_chain: fx::FxChain::Serial,
             master_bus: MasterBus::new(sample_rate),
             drive: 1.0,
         }
@@ -449,6 +458,7 @@ impl DrumEngine {
         q.level = p.level.clamp(0.0, 1.0);
         q.pan = p.pan.clamp(0.0, 1.0);
         q.send = p.send.clamp(0.0, 1.0);
+        q.fxdst = p.fxdst.min(2);
         let fmode = p.fmode % 5;
         if q.fmode != fmode {
             q.fmode = fmode;
@@ -471,6 +481,7 @@ impl DrumEngine {
             PartParam::Level => p.level = v.clamp(0.0, 1.0),
             PartParam::Pan => p.pan = v.clamp(0.0, 1.0),
             PartParam::Send => p.send = v.clamp(0.0, 1.0),
+            PartParam::FxDst => p.fxdst = (v as u8).min(2),
             PartParam::FMode => {
                 let fmode = v as u8 % 5;
                 if p.fmode != fmode {
@@ -499,12 +510,16 @@ impl DrumEngine {
         self.parts[part as usize].sample.set_sample(data);
     }
 
+    pub fn load_sample_i16(&mut self, part: Part, data: Vec<i16>) -> Vec<i16> {
+        self.parts[part as usize].sample.set_sample_i16(data)
+    }
+
     pub fn has_sample(&self, part: Part) -> bool {
         self.parts[part as usize].sample.has_sample()
     }
 
     /// The slot's PCM data (empty when unused) — for firmware persistence.
-    pub fn sample_data(&self, part: Part) -> &[f32] {
+    pub fn sample_data(&self, part: Part) -> &[i16] {
         &self.parts[part as usize].sample.data
     }
 
@@ -541,26 +556,58 @@ impl DrumEngine {
         self.send_fx.param(slot, which)
     }
 
+    /// Push the current tempo (UI BPM or tracked external MIDI clock) into
+    /// tempo-synced send effects — currently the delay slots.
+    pub fn set_fx_bpm(&mut self, bpm: f32) {
+        self.send_fx.set_bpm(bpm);
+    }
+
+    /// Per-slot delay tempo sync: while on, the slot's time knob selects a
+    /// beat division instead of a free 20 ms–1 s sweep.
+    pub fn set_fx_sync(&mut self, slot: usize, on: bool) {
+        self.send_fx.set_sync(slot, on);
+    }
+
+    pub fn fx_sync(&self, slot: usize) -> bool {
+        self.send_fx.sync(slot)
+    }
+
+    /// How the three send slots interconnect (serial / parallel / chains).
+    pub fn set_fx_chain(&mut self, chain: FxChain) {
+        self.fx_chain = chain;
+    }
+
+    pub fn fx_chain(&self) -> FxChain {
+        self.fx_chain
+    }
+
     /// Any voice still sounding — UI/governor bookkeeping.
     pub fn active_voices(&self) -> usize {
         self.parts
             .iter()
-            .filter(|p| p.voice.active() || p.sample.active())
+            .filter(|p| match p.engine {
+                EngineKind::Model => p.voice.active(),
+                EngineKind::Sample => p.sample.active(),
+            })
             .count()
     }
 
     // -- render ---------------------------------------------------------
 
-    /// Render voices into a slice: `out` gets the dry mix, `send` the
-    /// pre-FX send bus. Slices must be the same length.
+    /// Render voices into a slice: `out` gets the dry mix and `sends` the
+    /// three pre-FX send buses — each part's send lands on the bus its
+    /// `fxdst` selects. All slices must be the same length.
     ///
-    /// Part-major layout: inactive parts and the per-part pan gains are
-    /// resolved once per segment — `from_mono_panned`'s sin/cos per sample
-    /// per part is what made idle rendering cost milliseconds.
-    fn render_segment(&mut self, out: &mut [StereoSample], send: &mut [StereoSample]) {
-        for (s, w) in out.iter_mut().zip(send.iter_mut()) {
+    /// Part-major layout: inactive parts, the per-part pan gains and the
+    /// send destination are resolved once per segment — per-sample
+    /// trig/branches are what made idle rendering cost milliseconds.
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
+    fn render_segment(&mut self, out: &mut [StereoSample], sends: &mut [&mut [StereoSample]; 3]) {
+        for s in out.iter_mut() {
             *s = StereoSample::ZERO;
-            *w = StereoSample::ZERO;
+        }
+        for bus in sends.iter_mut() {
+            bus.fill(StereoSample::ZERO);
         }
         for slot in self.parts.iter_mut() {
             let active = match slot.engine {
@@ -578,7 +625,8 @@ impl DrumEngine {
             if strip_on {
                 slot.strip.sync(&slot.params);
             }
-            for (o, w) in out.iter_mut().zip(send.iter_mut()) {
+            let w = &mut *sends[(slot.params.fxdst % 3) as usize];
+            for (o, w) in out.iter_mut().zip(w.iter_mut()) {
                 let mut v = match slot.engine {
                     EngineKind::Model => slot.voice.next_sample(),
                     EngineKind::Sample => slot.sample.next_sample(),
@@ -599,6 +647,7 @@ impl DrumEngine {
 
     /// Render a block, firing sequencer steps at their exact sample offset.
     /// `out` is overwritten with dry mix + post-FX send return.
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
     pub fn process_block(&mut self, out: &mut [StereoSample]) {
         let d = ((self.drive - 1.0) / 5.0).clamp(0.0, 1.0);
         let tube = (d > 0.001).then(|| {
@@ -615,18 +664,25 @@ impl DrumEngine {
         // and stall every sample write over the octal bus. `out` is chunked
         // to the scratch size; effects are per-sample, so chunk boundaries
         // don't change semantics.
-        let mut send_scratch = [StereoSample::ZERO; MAX_BLOCK];
+        let mut send_scratch = [[StereoSample::ZERO; MAX_BLOCK]; 3];
+        let [b0, b1, b2] = &mut send_scratch;
+        let terminals = self.fx_chain.terminals();
         for chunk in out.chunks_mut(MAX_BLOCK) {
-            let send = &mut send_scratch[..chunk.len()];
+            let n = chunk.len();
             let mut done = 0usize;
-            while done < chunk.len() {
-                let remaining = chunk.len() - done;
+            while done < n {
+                let remaining = n - done;
                 let seg = self
                     .seq
                     .next_event_in(remaining)
                     .unwrap_or(remaining)
                     .min(remaining);
-                self.render_segment(&mut chunk[done..done + seg], &mut send[done..done + seg]);
+                let mut seg_buses: [&mut [StereoSample]; 3] = [
+                    &mut b0[done..done + seg],
+                    &mut b1[done..done + seg],
+                    &mut b2[done..done + seg],
+                ];
+                self.render_segment(&mut chunk[done..done + seg], &mut seg_buses);
                 done += seg;
                 if let Some(fires) = self.seq.advance(seg) {
                     for i in 0..fires.count {
@@ -636,9 +692,22 @@ impl DrumEngine {
                 }
             }
 
-            self.send_fx.process_block(send);
-            for (o, w) in chunk.iter_mut().zip(send.iter()) {
-                *o = self.master_bus.process(*o + *w, tube.as_ref(), makeup);
+            let mut buses: [&mut [StereoSample]; 3] =
+                [&mut b0[..n], &mut b1[..n], &mut b2[..n]];
+            self.send_fx.process_buses(&mut buses, self.fx_chain);
+            let [t0, t1, t2] = terminals;
+            for (i, o) in chunk.iter_mut().enumerate() {
+                let mut wet = StereoSample::ZERO;
+                if t0 {
+                    wet = wet + b0[i];
+                }
+                if t1 {
+                    wet = wet + b1[i];
+                }
+                if t2 {
+                    wet = wet + b2[i];
+                }
+                *o = self.master_bus.process(*o + wet, tube.as_ref(), makeup);
             }
         }
     }

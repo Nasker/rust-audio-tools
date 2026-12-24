@@ -15,7 +15,7 @@ use crate::PartParams;
 pub const MAX_SAMPLES: usize = 66_000;
 
 pub struct SampleVoice {
-    pub data: Vec<f32>,
+    pub data: Vec<i16>,
     pos: f32,
     step: f32,
     env: ExpEnv,
@@ -43,9 +43,18 @@ impl SampleVoice {
     /// Replace the slot's content. Over-length input is truncated.
     pub fn set_sample(&mut self, data: &[f32]) {
         self.data.clear();
-        self.data
-            .extend_from_slice(&data[..data.len().min(MAX_SAMPLES)]);
+        self.data.extend(
+            data.iter()
+                .take(MAX_SAMPLES)
+                .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
+        );
         self.active = false;
+    }
+
+    pub fn set_sample_i16(&mut self, mut data: Vec<i16>) -> Vec<i16> {
+        data.truncate(MAX_SAMPLES);
+        self.active = false;
+        std::mem::replace(&mut self.data, data)
     }
 
     pub fn has_sample(&self) -> bool {
@@ -68,6 +77,7 @@ impl SampleVoice {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
     pub fn next_sample(&mut self) -> f32 {
         if !self.active {
             return 0.0;
@@ -78,7 +88,9 @@ impl SampleVoice {
             return 0.0;
         }
         let frac = self.pos - i as f32;
-        let mut s = self.data[i] + (self.data[i + 1] - self.data[i]) * frac;
+        let s0 = self.data[i] as f32;
+        let s1 = self.data[i + 1] as f32;
+        let mut s = (s0 + (s1 - s0) * frac) * (1.0 / 32768.0);
         self.pos += self.step;
         if self.crush_bits < 16 {
             let g = (1u32 << (self.crush_bits - 1)) as f32;

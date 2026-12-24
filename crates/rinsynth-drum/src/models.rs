@@ -459,13 +459,14 @@ impl Clap {
     pub fn new(sample_rate: SampleRate) -> Self {
         let mut filt = SVFilter::new(1200.0, 0.4, sample_rate);
         filt.set_mode(FilterMode::BandPass);
+        let flam_period = (0.011 * sample_rate as f32) as u32;
         Self {
             sr: sample_rate as f32,
             filt,
             env: ExpEnv::new(),
             vel: 0.0,
-            t: 0,
-            flam_period: (0.011 * sample_rate as f32) as u32,
+            t: flam_period * 4,
+            flam_period,
             noise: Noise::new(0xC1A9_5EED),
         }
     }

@@ -139,6 +139,7 @@ impl StripFilter {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
     fn process(&mut self, x: f32) -> f32 {
         self.coeffs.slew(&self.target);
         let c = &self.coeffs;
@@ -229,6 +230,7 @@ impl ChannelStrip {
     /// Strip path: SVF (when enabled) → waveshaper (when enabled). The
     /// param flags gate each stage — a stock part costs two branches.
     #[inline]
+    #[cfg_attr(target_os = "espidf", link_section = ".iram1.text")]
     pub fn process(&mut self, v: f32, p: &PartParams) -> f32 {
         let v = if p.fmode > 0 { self.filter.process(v) } else { v };
         if p.dtype > 0 {
