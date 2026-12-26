@@ -46,6 +46,10 @@ static LOOP_STAGE: AtomicU32 = AtomicU32::new(0);
 /// (ESP_OK = 0) — firmware blob persistence has no serial console either.
 static NVS_SAVE_ERR: AtomicU32 = AtomicU32::new(0);
 static NVS_LOAD_ERR: AtomicU32 = AtomicU32::new(0);
+/// Failed I2S writes and app command-queue drops — silent-fault counters
+/// for the /stats endpoint.
+static TX_ERRORS: AtomicU32 = AtomicU32::new(0);
+static CMD_DROPS: AtomicU32 = AtomicU32::new(0);
 
 pub fn active_voices() -> usize {
     ACTIVE_VOICES.load(Ordering::Relaxed)
@@ -121,6 +125,24 @@ pub fn loop_stage() -> u32 {
 }
 pub fn set_loop_stage(n: u32) {
     LOOP_STAGE.store(n, Ordering::Relaxed);
+}
+
+/// Failed I2S writes — surfaced in /stats so DMA faults are visible
+/// without a serial console.
+pub fn note_tx_err() {
+    TX_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+pub fn tx_errors() -> u32 {
+    TX_ERRORS.load(Ordering::Relaxed)
+}
+
+/// App command-queue drops — a user's edit silently vanishing is a bug
+/// worth seeing in /stats.
+pub fn note_cmd_drop() {
+    CMD_DROPS.fetch_add(1, Ordering::Relaxed);
+}
+pub fn cmd_drops() -> u32 {
+    CMD_DROPS.load(Ordering::Relaxed)
 }
 pub fn web_ready() -> bool {
     WEB_READY.load(Ordering::Relaxed)

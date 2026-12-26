@@ -240,6 +240,9 @@ impl SendFx {
 
     /// Tempo synced FX resolve against — UI BPM or tracked MIDI clock.
     pub fn set_bpm(&mut self, bpm: f32) {
+        if !bpm.is_finite() {
+            return;
+        }
         self.bpm = bpm.clamp(20.0, 300.0);
         for slot in &mut self.slots {
             if let FxSlot::Delay(d) = slot {
@@ -284,7 +287,7 @@ impl SendFx {
     }
 
     pub fn set_param(&mut self, slot: usize, which: u8, v: f32) {
-        if slot >= 3 {
+        if slot >= 3 || !v.is_finite() {
             return;
         }
         if let Some(p) = self.params.get_mut(slot).and_then(|p| p.get_mut(which as usize)) {

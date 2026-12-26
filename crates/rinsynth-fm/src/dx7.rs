@@ -52,7 +52,8 @@
 
 use crate::engine::{FmParam, RATIOS};
 use rinsynth_dsp::embedded::soft_clip;
-use rinsynth_dsp::{Chorus, Delay, Effect};
+use rinsynth_dsp::{Chorus, Delay, Distortion, Effect, Reverb};
+use rinsynth_model::effects::DistortionType;
 use rinsynth_model::event::{SynthEvent, SynthEventKind};
 use rinsynth_model::types::StereoSample;
 
@@ -1097,6 +1098,11 @@ fn op_fb(
 trait BlockProcess {
     fn process_block(&mut self, buf: &mut [StereoSample]);
 }
+impl BlockProcess for Distortion {
+    fn process_block(&mut self, buf: &mut [StereoSample]) {
+        Distortion::process_block(self, buf);
+    }
+}
 impl BlockProcess for Chorus {
     fn process_block(&mut self, buf: &mut [StereoSample]) {
         Chorus::process_block(self, buf);
@@ -1105,6 +1111,11 @@ impl BlockProcess for Chorus {
 impl BlockProcess for Delay {
     fn process_block(&mut self, buf: &mut [StereoSample]) {
         Delay::process_block(self, buf);
+    }
+}
+impl BlockProcess for Reverb {
+    fn process_block(&mut self, buf: &mut [StereoSample]) {
+        Reverb::process_block(self, buf);
     }
 }
 
@@ -1136,6 +1147,27 @@ pub enum Dx7Param {
     /// (The 4-op engine has no OpMute — it fakes mutes via OpLevel 0;
     /// the DX7 hardware switch is native.)
     OpMute(u8),
+    /// Full-fidelity EG access for the Dexed-style web editor:
+    /// i = op*4+seg (op internal 0..5, seg 0..3 = R1..R4), v = 0..99.
+    /// Unlike the ADSR setters these hit one segment exactly.
+    OpEnvRate(u8),
+    /// i = op*4+seg → levels[seg] (L1..L4), v = 0..99.
+    OpEnvLevel(u8),
+    OpMode(u8),       // internal op index; 0 = ratio, 1 = fixed freq
+    OpCoarse(u8),     // internal op index, 0..31
+    OpFine(u8),       // internal op index, 0..99
+    OpAms(u8),        // internal op index, amp-mod sensitivity 0..3
+    OpKvs(u8),        // internal op index, key-velocity sensitivity 0..7
+    OpBreakpoint(u8), // internal op index, key-scale breakpoint 0..99
+    OpLeftDepth(u8),  // internal op index, 0..99
+    OpRightDepth(u8), // internal op index, 0..99
+    OpLeftCurve(u8),  // internal op index, 0..3
+    OpRightCurve(u8), // internal op index, 0..3
+    PitchRate(u8),    // seg 0..3 → pitch_rates, v = 0..99
+    PitchLevel(u8),   // seg 0..3 → pitch_levels, v = 0..99
+    LfoWave,          // 0..5
+    LfoKeySync,       // on = v >= 0.5
+    OscKeySync,       // on = v >= 0.5
     LfoSpeed,       // 0..99
     LfoDelay,       // 0..99
     LfoPmd,         // 0..99
@@ -1153,6 +1185,14 @@ pub enum Dx7Param {
     DelayTime,      // seconds, 0.02..1.5
     DelayFeedback,  // 0..0.85
     DelayMix,       // 0..1
+    DistOn,         // on = v >= 0.5
+    DistType,       // DistortionType::from_index
+    DistDrive,      // 0..1
+    DistMix,        // 0..1
+    ReverbOn,       // on = v >= 0.5
+    ReverbRoom,     // 0..1
+    ReverbDamp,     // 0..1
+    ReverbMix,      // 0..1
 }
 
 pub struct Dx7Engine {
@@ -1172,14 +1212,22 @@ pub struct Dx7Engine {
     buf: [StereoSample; CHUNK],
     buf_pos: usize,
     // Global FX chain — applied after the voice mix, NOT part of patches.
+    // FX chain: Distortion → Chorus → Delay → Reverb (same order as the
+    // subtractive engine's embedded chain).
+    dist: Distortion,
     chorus: Chorus,
     delay: Delay,
+    reverb: Reverb,
+    dist_on: bool,
     chorus_on: bool,
     delay_on: bool,
+    reverb_on: bool,
     /// FX wet gates: ramp 0→1 over ~15 ms after enabling so the effect
     /// fades in instead of stepping the mix. 1.0 = fully applied.
+    dist_gate: f32,
     chorus_gate: f32,
     delay_gate: f32,
+    reverb_gate: f32,
     // MIDI expression state (Part 1: CC/aftertouch handling).
     /// CC64 sustain pedal (value >= 64 = down).
     sustain_pedal: bool,
@@ -1218,6 +1266,13 @@ impl Dx7Engine {
         delay.set_mix(0.25);
         delay.set_ping_pong(true);
         delay.set_param_slew(true);
+        let mut dist = Distortion::new();
+        dist.set_drive(0.35);
+        dist.set_mix(0.5);
+        let mut reverb = Reverb::new(sample_rate);
+        reverb.set_room_size(0.55);
+        reverb.set_damping(0.45);
+        reverb.set_mix(0.2);
         let patch = Dx7Voice::init_patch();
         // Boot gain = patch volume: no fade-in on power-up.
         let boot_gain = patch.master_volume;
@@ -1236,12 +1291,18 @@ impl Dx7Engine {
             lfo,
             buf: [StereoSample::ZERO; CHUNK],
             buf_pos: CHUNK,
+            dist,
             chorus,
             delay,
+            reverb,
+            dist_on: false,
             chorus_on: false,
             delay_on: false,
+            reverb_on: false,
+            dist_gate: 0.0,
             chorus_gate: 0.0,
             delay_gate: 0.0,
+            reverb_gate: 0.0,
             sustain_pedal: false,
             // NOTE: the mod sources default to 0 (not 127) — the applied
             // depth is pmd + (max - pmd) * mod_eff, so 0 reproduces the
@@ -1570,6 +1631,12 @@ impl Dx7Engine {
         // FX wet gates: ramp 0→1 over ~FX_GATE_SLEW_SECS after enable so
         // toggling mid-audio crossfades instead of stepping the mix.
         // Disable cuts outright (tail cut is acceptable).
+        // Order matches the subtractive's embedded chain: Dist→Cho→Dly→Rev.
+        if self.dist_on {
+            let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
+            self.dist_gate = (self.dist_gate + gstep).min(1.0);
+            Self::apply_fx_gated(&mut self.dist, &mut mix, self.dist_gate);
+        }
         if self.chorus_on {
             let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
             self.chorus_gate = (self.chorus_gate + gstep).min(1.0);
@@ -1579,6 +1646,11 @@ impl Dx7Engine {
             let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
             self.delay_gate = (self.delay_gate + gstep).min(1.0);
             Self::apply_fx_gated(&mut self.delay, &mut mix, self.delay_gate);
+        }
+        if self.reverb_on {
+            let gstep = CHUNK as f32 / (FX_GATE_SLEW_SECS * sr);
+            self.reverb_gate = (self.reverb_gate + gstep).min(1.0);
+            Self::apply_fx_gated(&mut self.reverb, &mut mix, self.reverb_gate);
         }
         for s in mix.iter_mut() {
             s.left = soft_clip(s.left);
@@ -1672,6 +1744,55 @@ impl Dx7Engine {
                     p.op_switch &= !(1 << i);
                 }
             }
+            Dx7Param::OpEnvRate(i) => {
+                let (o, s) = ((i / 4) as usize & 7, (i % 4) as usize);
+                p.ops[o.min(5)].rates[s] = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpEnvLevel(i) => {
+                let (o, s) = ((i / 4) as usize & 7, (i % 4) as usize);
+                p.ops[o.min(5)].levels[s] = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpMode(i) => {
+                p.ops[(i as usize).min(5)].mode = (v >= 0.5) as u8
+            }
+            Dx7Param::OpCoarse(i) => {
+                p.ops[(i as usize).min(5)].coarse = v.clamp(0.0, 31.0) as u8
+            }
+            Dx7Param::OpFine(i) => {
+                p.ops[(i as usize).min(5)].fine = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpAms(i) => p.ops[(i as usize).min(5)].ams = v.clamp(0.0, 3.0) as u8,
+            Dx7Param::OpKvs(i) => p.ops[(i as usize).min(5)].kvs = v.clamp(0.0, 7.0) as u8,
+            Dx7Param::OpBreakpoint(i) => {
+                p.ops[(i as usize).min(5)].breakpoint = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpLeftDepth(i) => {
+                p.ops[(i as usize).min(5)].left_depth = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpRightDepth(i) => {
+                p.ops[(i as usize).min(5)].right_depth = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::OpLeftCurve(i) => {
+                p.ops[(i as usize).min(5)].left_curve = v.clamp(0.0, 3.0) as u8
+            }
+            Dx7Param::OpRightCurve(i) => {
+                p.ops[(i as usize).min(5)].right_curve = v.clamp(0.0, 3.0) as u8
+            }
+            Dx7Param::PitchRate(s) => {
+                p.pitch_rates[(s as usize).min(3)] = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::PitchLevel(s) => {
+                p.pitch_levels[(s as usize).min(3)] = v.clamp(0.0, 99.0) as u8
+            }
+            Dx7Param::LfoWave => {
+                p.lfo_wave = v.clamp(0.0, 5.0) as u8;
+                self.lfo.reset(p.lfo_speed, p.lfo_delay, p.lfo_wave, p.lfo_key_sync);
+            }
+            Dx7Param::LfoKeySync => {
+                p.lfo_key_sync = v >= 0.5;
+                self.lfo.reset(p.lfo_speed, p.lfo_delay, p.lfo_wave, p.lfo_key_sync);
+            }
+            Dx7Param::OscKeySync => p.osc_key_sync = v >= 0.5,
             Dx7Param::LfoSpeed => {
                 p.lfo_speed = v.clamp(0.0, 99.0) as u8;
                 self.lfo.reset(p.lfo_speed, p.lfo_delay, p.lfo_wave, p.lfo_key_sync);
@@ -1709,6 +1830,26 @@ impl Dx7Engine {
             Dx7Param::DelayTime => self.delay.set_delay_time_slewed(v.clamp(0.02, 1.5)),
             Dx7Param::DelayFeedback => self.delay.set_feedback_slewed(v.clamp(0.0, 0.85)),
             Dx7Param::DelayMix => self.delay.set_mix_slewed(v.clamp(0.0, 1.0)),
+            Dx7Param::DistOn => {
+                let on = v >= 0.5;
+                if on && !self.dist_on {
+                    self.dist_gate = 0.0; // fade in over ~15 ms
+                }
+                self.dist_on = on;
+            }
+            Dx7Param::DistType => self.dist.set_type(DistortionType::from_index(v as u8)),
+            Dx7Param::DistDrive => self.dist.set_drive(v),
+            Dx7Param::DistMix => self.dist.set_mix(v),
+            Dx7Param::ReverbOn => {
+                let on = v >= 0.5;
+                if on && !self.reverb_on {
+                    self.reverb_gate = 0.0; // fade in over ~15 ms
+                }
+                self.reverb_on = on;
+            }
+            Dx7Param::ReverbRoom => self.reverb.set_room_size(v),
+            Dx7Param::ReverbDamp => self.reverb.set_damping(v),
+            Dx7Param::ReverbMix => self.reverb.set_mix(v),
         }
         // Volume changes while silent snap; while sounding they slew in
         // render_chunk. (Runs for every arm — cheap and only mutates
@@ -1732,6 +1873,26 @@ impl Dx7Engine {
     }
     pub fn delay_on(&self) -> bool {
         self.delay_on
+    }
+    pub fn dist_on(&self) -> bool {
+        self.dist_on
+    }
+    pub fn reverb_on(&self) -> bool {
+        self.reverb_on
+    }
+    /// FX units for the UI state mirror (the subtractive's web surface
+    /// publishes these in `/patch`; params live on the units themselves).
+    pub fn dist(&self) -> &Distortion {
+        &self.dist
+    }
+    pub fn chorus(&self) -> &Chorus {
+        &self.chorus
+    }
+    pub fn delay(&self) -> &Delay {
+        &self.delay
+    }
+    pub fn reverb(&self) -> &Reverb {
+        &self.reverb
     }
     pub fn set_voice_cap(&mut self, n: usize) {
         self.cap = n.clamp(1, self.voices.len());
@@ -1788,6 +1949,8 @@ pub fn factory_bank_dx7() -> Vec<Dx7Voice> {
 /// `FmParam` maps).
 pub fn dx7_param_from_fm(p: FmParam, _v: f32) -> Option<Dx7Param> {
     let op = |i: u8| 5 - i.min(5);
+    // Packed web index (web_op*4+seg) → packed internal index.
+    let seg = |i: u8| op(i / 4) * 4 + i % 4;
     Some(match p {
         FmParam::Algorithm => Dx7Param::Algorithm,
         FmParam::Feedback => Dx7Param::Feedback,
@@ -1797,6 +1960,32 @@ pub fn dx7_param_from_fm(p: FmParam, _v: f32) -> Option<Dx7Param> {
         FmParam::OpDecay(i) => Dx7Param::OpDecay(op(i)),
         FmParam::OpSustain(i) => Dx7Param::OpSustain(op(i)),
         FmParam::OpRelease(i) => Dx7Param::OpRelease(op(i)),
+        FmParam::OpEnvRate(i) => Dx7Param::OpEnvRate(seg(i)),
+        FmParam::OpEnvLevel(i) => Dx7Param::OpEnvLevel(seg(i)),
+        FmParam::OpMode(i) => Dx7Param::OpMode(op(i)),
+        FmParam::OpCoarse(i) => Dx7Param::OpCoarse(op(i)),
+        FmParam::OpFine(i) => Dx7Param::OpFine(op(i)),
+        FmParam::OpDetune(i) => Dx7Param::OpDetune(op(i)),
+        FmParam::OpRateScale(i) => Dx7Param::OpRateScale(op(i)),
+        FmParam::OpAms(i) => Dx7Param::OpAms(op(i)),
+        FmParam::OpKvs(i) => Dx7Param::OpKvs(op(i)),
+        FmParam::OpBreakpoint(i) => Dx7Param::OpBreakpoint(op(i)),
+        FmParam::OpLeftDepth(i) => Dx7Param::OpLeftDepth(op(i)),
+        FmParam::OpRightDepth(i) => Dx7Param::OpRightDepth(op(i)),
+        FmParam::OpLeftCurve(i) => Dx7Param::OpLeftCurve(op(i)),
+        FmParam::OpRightCurve(i) => Dx7Param::OpRightCurve(op(i)),
+        FmParam::OpMute(i) => Dx7Param::OpMute(op(i)),
+        FmParam::PitchRate(s) => Dx7Param::PitchRate(s),
+        FmParam::PitchLevel(s) => Dx7Param::PitchLevel(s),
+        FmParam::LfoSpeed => Dx7Param::LfoSpeed,
+        FmParam::LfoDelay => Dx7Param::LfoDelay,
+        FmParam::LfoPmd => Dx7Param::LfoPmd,
+        FmParam::LfoAmd => Dx7Param::LfoAmd,
+        FmParam::LfoWave => Dx7Param::LfoWave,
+        FmParam::LfoKeySync => Dx7Param::LfoKeySync,
+        FmParam::OscKeySync => Dx7Param::OscKeySync,
+        FmParam::PitchModSens => Dx7Param::PitchModSens,
+        FmParam::Transpose => Dx7Param::Transpose,
         FmParam::MasterVolume => Dx7Param::MasterVolume,
         FmParam::VoiceCap => Dx7Param::VoiceCap,
         FmParam::Bpm => Dx7Param::Bpm,
@@ -1808,6 +1997,14 @@ pub fn dx7_param_from_fm(p: FmParam, _v: f32) -> Option<Dx7Param> {
         FmParam::DelayTime => Dx7Param::DelayTime,
         FmParam::DelayFeedback => Dx7Param::DelayFeedback,
         FmParam::DelayMix => Dx7Param::DelayMix,
+        FmParam::DistOn => Dx7Param::DistOn,
+        FmParam::DistType => Dx7Param::DistType,
+        FmParam::DistDrive => Dx7Param::DistDrive,
+        FmParam::DistMix => Dx7Param::DistMix,
+        FmParam::ReverbOn => Dx7Param::ReverbOn,
+        FmParam::ReverbRoom => Dx7Param::ReverbRoom,
+        FmParam::ReverbDamp => Dx7Param::ReverbDamp,
+        FmParam::ReverbMix => Dx7Param::ReverbMix,
     })
 }
 

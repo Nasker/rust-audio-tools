@@ -39,6 +39,9 @@ fn ref_param(p: FmParam) -> engine_u32::FmParam {
         FmParam::DelayTime => R::DelayTime,
         FmParam::DelayFeedback => R::DelayFeedback,
         FmParam::DelayMix => R::DelayMix,
+        // Full-fidelity DX7 params have no counterpart in the frozen
+        // reference engine — the golden tests never exercise them.
+        _ => unreachable!("ref engine has no DX7 op/env/lfo params"),
     }
 }
 

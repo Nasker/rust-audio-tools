@@ -81,6 +81,9 @@ impl Sequencer {
     }
 
     pub fn set_bpm(&mut self, bpm: f32) {
+        if !bpm.is_finite() {
+            return;
+        }
         self.bpm = bpm.clamp(30.0, 300.0);
     }
 
@@ -89,6 +92,9 @@ impl Sequencer {
     }
 
     pub fn set_swing(&mut self, s: f32) {
+        if !s.is_finite() {
+            return;
+        }
         self.swing = s.clamp(0.0, 0.75);
     }
 

@@ -90,6 +90,36 @@ pub enum FmParam {
     OpDecay(u8),      // 0..1 -> seconds curve
     OpSustain(u8),    // 0..1
     OpRelease(u8),    // 0..1 -> seconds curve
+    // Full-fidelity op fields (Dexed-style web editor). Op index is the
+    // WEB index (0 = OP1); dx7_param_from_fm flips to internal order.
+    // Env indices pack web_op*4 + seg (seg 0..3); v is raw DX7 0..99
+    // unless noted.
+    OpEnvRate(u8),    // packed web_op*4+seg, 0..99
+    OpEnvLevel(u8),   // packed web_op*4+seg, 0..99
+    OpMode(u8),       // 0 = ratio, 1 = fixed
+    OpCoarse(u8),     // 0..31
+    OpFine(u8),       // 0..99
+    OpDetune(u8),     // 0..14
+    OpRateScale(u8),  // 0..7
+    OpAms(u8),        // 0..3
+    OpKvs(u8),        // 0..7
+    OpBreakpoint(u8), // 0..99
+    OpLeftDepth(u8),  // 0..99
+    OpRightDepth(u8), // 0..99
+    OpLeftCurve(u8),  // 0..3
+    OpRightCurve(u8), // 0..3
+    OpMute(u8),       // on = v >= 0.5
+    PitchRate(u8),    // seg 0..3, 0..99
+    PitchLevel(u8),   // seg 0..3, 0..99
+    LfoSpeed,         // 0..99
+    LfoDelay,         // 0..99
+    LfoPmd,           // 0..99
+    LfoAmd,           // 0..99
+    LfoWave,          // 0..5
+    LfoKeySync,       // on = v >= 0.5
+    OscKeySync,       // on = v >= 0.5
+    PitchModSens,     // 0..7
+    Transpose,        // 0..48
     MasterVolume,     // 0..1
     VoiceCap,         // 1..12
     Bpm,              // 20..300 (retained for future tempo-synced features)
@@ -101,6 +131,14 @@ pub enum FmParam {
     DelayTime,        // seconds, 0.02..1.5
     DelayFeedback,    // 0..0.85 (kept under Delay's internal 0.95)
     DelayMix,         // 0..1
+    DistOn,           // on = v >= 0.5
+    DistType,         // 0..3 (DistortionType::from_index)
+    DistDrive,        // 0..1
+    DistMix,          // 0..1
+    ReverbOn,         // on = v >= 0.5
+    ReverbRoom,       // 0..1
+    ReverbDamp,       // 0..1
+    ReverbMix,        // 0..1
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -847,6 +885,9 @@ impl FmEngine {
             FmParam::DelayTime => self.delay.set_delay_time(v.clamp(0.02, 1.5)),
             FmParam::DelayFeedback => self.delay.set_feedback(v.clamp(0.0, 0.85)),
             FmParam::DelayMix => self.delay.set_mix(v.clamp(0.0, 1.0)),
+            // DX7-only params (full-fidelity web editor): no-op on the
+            // 4-op engine — they map to Dx7Param in dx7_param_from_fm.
+            _ => {}
         }
     }
 

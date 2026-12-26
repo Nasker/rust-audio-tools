@@ -53,6 +53,12 @@ pub fn dropped_events() -> usize {
     EVENTS.dropped()
 }
 
+/// Realtime bytes dropped on a full RT queue — clock/transport loss shows
+/// up here when the consumer can't keep up.
+pub fn dropped_rt_bytes() -> usize {
+    RT_QUEUE.dropped()
+}
+
 /// Enqueue a note/control event and mark live input, cancelling the boot demo.
 /// Overflow still drops new events; NoteOff recovery is a separate policy change.
 pub fn push_event(ev: SynthEvent) {

@@ -1213,6 +1213,14 @@ impl Distortion {
         )
     }
 
+    /// Block equivalent of `process_stereo` (bit-exact — per-sample loop).
+    #[link_section = ".iram1.text"]
+    pub fn process_block(&mut self, buf: &mut [StereoSample]) {
+        for s in buf.iter_mut() {
+            *s = self.process_stereo(*s);
+        }
+    }
+
     pub fn set_drive(&mut self, drive: f32) {
         self.drive = drive.clamp(0.0, 1.0);
         // Tube: 1/sqrt(1+29d); Fuzz: 1.25/sqrt(1+1.5d)

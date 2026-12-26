@@ -67,7 +67,12 @@ pub fn parse_syx(data: &[u8]) -> Result<Vec<Dx7Voice>, SyxError> {
 }
 
 /// Unpack one 128-byte packed voice. Op block 0 = DX7 OP6 = internal
-/// index 0 (msfa processing order).
+/// index 0 (msfa processing order). Public as `unpack_voice` — the
+/// firmware's persisted user bank stores this exact format.
+pub fn unpack_voice(d: &[u8]) -> Dx7Voice {
+    parse_packed_voice(d)
+}
+
 fn parse_packed_voice(d: &[u8]) -> Dx7Voice {
     debug_assert_eq!(d.len(), 128);
     let mut v = Dx7Voice::init_patch();
@@ -108,6 +113,42 @@ fn parse_packed_voice(d: &[u8]) -> Dx7Voice {
     v.custom_flags = None;
     v.master_volume = 0.7;
     v
+}
+
+/// Pack a voice back into the 128-byte DX7 layout — the exact inverse of
+/// `parse_packed_voice` (op_switch/custom_flags/category/master_volume are
+/// metadata and are NOT encoded). Used by the firmware to persist its
+/// user bank to flash and by the web editor to upload an edited patch.
+pub fn pack_voice(v: &Dx7Voice) -> [u8; 128] {
+    let mut d = [0u8; 128];
+    for (op, o) in v.ops.iter().enumerate() {
+        let off = op * 17;
+        d[off..off + 4].copy_from_slice(&o.rates);
+        d[off + 4..off + 8].copy_from_slice(&o.levels);
+        d[off + 8] = o.breakpoint.min(99);
+        d[off + 9] = o.left_depth.min(99);
+        d[off + 10] = o.right_depth.min(99);
+        d[off + 11] = (o.left_curve & 3) | ((o.right_curve & 3) << 2);
+        d[off + 12] = (o.rate_scale & 7) | ((o.detune & 0x0f) << 3);
+        d[off + 13] = (o.ams & 3) | ((o.kvs & 7) << 2);
+        d[off + 14] = o.out_level.min(99);
+        d[off + 15] = (o.mode & 1) | ((o.coarse & 0x1f) << 1);
+        d[off + 16] = o.fine.min(99);
+    }
+    d[102..106].copy_from_slice(&v.pitch_rates);
+    d[106..110].copy_from_slice(&v.pitch_levels);
+    d[110] = v.algorithm & 0x1f;
+    d[111] = (v.feedback & 7) | if v.osc_key_sync { 0x08 } else { 0 };
+    d[112] = v.lfo_speed.min(99);
+    d[113] = v.lfo_delay.min(99);
+    d[114] = v.lfo_pmd.min(99);
+    d[115] = v.lfo_amd.min(99);
+    d[116] = (v.lfo_wave & 7)
+        | if v.lfo_key_sync { 0x10 } else { 0 }
+        | ((v.pitch_mod_sens & 7) << 5);
+    d[117] = v.transpose.min(48);
+    d[118..128].copy_from_slice(&v.name);
+    d
 }
 
 // ---------------------------------------------------------------------------

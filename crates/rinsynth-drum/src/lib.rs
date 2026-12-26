@@ -448,30 +448,56 @@ impl DrumEngine {
     }
 
     /// Bulk-assign a part's params (kit restore) — same clamps as the
-    /// individual setters.
+    /// individual setters. Non-finite fields are ignored (clamp passes
+    /// NaN through, so a corrupt blob could otherwise poison a part).
     pub fn set_params(&mut self, part: Part, p: PartParams) {
         let slot = &mut self.parts[part as usize];
         let q = &mut slot.params;
-        q.tune = p.tune.clamp(0.0, 1.0);
-        q.decay = p.decay.clamp(0.0, 1.0);
-        q.tone = p.tone.clamp(0.0, 1.0);
-        q.level = p.level.clamp(0.0, 1.0);
-        q.pan = p.pan.clamp(0.0, 1.0);
-        q.send = p.send.clamp(0.0, 1.0);
+        if p.tune.is_finite() {
+            q.tune = p.tune.clamp(0.0, 1.0);
+        }
+        if p.decay.is_finite() {
+            q.decay = p.decay.clamp(0.0, 1.0);
+        }
+        if p.tone.is_finite() {
+            q.tone = p.tone.clamp(0.0, 1.0);
+        }
+        if p.level.is_finite() {
+            q.level = p.level.clamp(0.0, 1.0);
+        }
+        if p.pan.is_finite() {
+            q.pan = p.pan.clamp(0.0, 1.0);
+        }
+        if p.send.is_finite() {
+            q.send = p.send.clamp(0.0, 1.0);
+        }
         q.fxdst = p.fxdst.min(2);
         let fmode = p.fmode % 5;
         if q.fmode != fmode {
             q.fmode = fmode;
             slot.strip.invalidate_filter_mode();
         }
-        q.fcut = p.fcut.clamp(0.0, 1.0);
-        q.fres = p.fres.clamp(0.0, 1.0);
+        if p.fcut.is_finite() {
+            q.fcut = p.fcut.clamp(0.0, 1.0);
+        }
+        if p.fres.is_finite() {
+            q.fres = p.fres.clamp(0.0, 1.0);
+        }
         q.dtype = p.dtype % 5;
-        q.drv = p.drv.clamp(0.0, 1.0);
-        q.dmix = p.dmix.clamp(0.0, 1.0);
+        if p.drv.is_finite() {
+            q.drv = p.drv.clamp(0.0, 1.0);
+        }
+        if p.dmix.is_finite() {
+            q.dmix = p.dmix.clamp(0.0, 1.0);
+        }
     }
 
     pub fn set_part_param(&mut self, part: Part, param: PartParam, v: f32) {
+        // NaN/Inf (malformed cmd values, corrupt blobs) would pass through
+        // the clamps below and persist into kit blobs — drop them here.
+        if !v.is_finite() {
+            return;
+        }
         let slot = &mut self.parts[part as usize];
         let p = &mut slot.params;
         match param {
@@ -527,6 +553,9 @@ impl DrumEngine {
 
     /// Normalized master drive (0..1), stored in the kit's 1..6 encoding.
     pub fn set_drive(&mut self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         self.drive = 1.0 + v.clamp(0.0, 1.0) * 5.0;
     }
 
@@ -536,6 +565,9 @@ impl DrumEngine {
     }
 
     pub fn set_drive_raw(&mut self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         self.drive = v.clamp(1.0, 6.0);
     }
 

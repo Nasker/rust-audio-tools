@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use esp_idf_hal::modem::Modem;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::handle::RawHandle;
+use esp_idf_svc::log::{EspIdfLogFilter, EspIdfLogger};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{
     AccessPointConfiguration, AuthMethod, ClientConfiguration, Configuration as WifiConfig,
@@ -22,6 +23,7 @@ use esp_idf_svc::wifi::{
 use esp_idf_sys::*;
 use log::info;
 use rinsynth_model::event::SynthEvent;
+use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::{Mutex, OnceLock};
 
@@ -57,10 +59,11 @@ pub struct WebApp {
     /// Handles one `;`-separated query segment the shared stack doesn't own
     /// (app param keys like "o1w", "mslot"). Return true if consumed.
     pub handle_cmd: fn(&str) -> bool,
-    /// Optional `POST /syx` body handler. Receives the whole request body
-    /// (≤64 KB) and returns (HTTP status, JSON body) — e.g. a DX7 sysex
-    /// bulk-dump parser. `None` → POST /syx answers 404.
-    pub syx_handler: Option<fn(&[u8]) -> (u16, String)>,
+    /// Optional `POST /syx` body handler. Receives the full URI (query may
+    /// carry app flags, e.g. `?cat=`) and the whole request body (≤64 KB),
+    /// returns (HTTP status, JSON body) — e.g. a DX7 sysex bulk-dump
+    /// parser. `None` → POST /syx answers 404.
+    pub syx_handler: Option<fn(&str, &[u8]) -> (u16, String)>,
     /// Optional `POST /sample` body handler for drum/sampler firmwares.
     /// Receives the full URI (query carries e.g. `?part=5`) + the body
     /// (≤256 KB — raw PCM shots, not a general sampler). `None` → 404.
@@ -99,6 +102,77 @@ pub fn query_param<'a>(seg: &'a str, name: &str) -> Option<&'a str> {
         .filter_map(|p| p.split_once('='))
         .find(|(k, _)| *k == name)
         .map(|(_, v)| v)
+}
+
+/// `parse::<f32>` accepts "NaN"/"inf"/"-inf" — non-finite values would
+/// poison DSP params (clamps pass NaN through) and then get persisted
+/// into kit/patch blobs, surviving reboots. All `v=` values must be finite.
+pub fn query_param_f32(seg: &str, name: &str) -> Option<f32> {
+    query_param(seg, name)?
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+// ---------------------------------------------------------------------------
+// Remote log tail — headless boxes have no UART viewer, so the last few log
+// records are kept in a ring and served at GET /log.
+// ---------------------------------------------------------------------------
+
+const LOG_TAIL_CAP: usize = 64;
+static LOG_TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static TEE_LOGGER: TeeLogger = TeeLogger {
+    inner: EspIdfLogger::new(EspIdfLogFilter::new()),
+};
+
+struct TeeLogger {
+    inner: EspIdfLogger<EspIdfLogFilter>,
+}
+
+impl log::Log for TeeLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        self.inner.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        // ~120 B/line cap — a long format can't outgrow the small ring.
+        let line = format!(
+            "({}) {}: {:.160}",
+            unsafe { esp_idf_sys::esp_log_timestamp() },
+            record.target(),
+            record.args()
+        );
+        let mut tail = LOG_TAIL.lock().unwrap_or_else(|e| e.into_inner());
+        if tail.len() >= LOG_TAIL_CAP {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+        drop(tail);
+        self.inner.log(record);
+    }
+
+    fn flush(&self) {}
+}
+
+/// Install the tee logger — drop-in for `EspLogger::initialize_default()`;
+/// every record still reaches UART and is now also mirrored into the ring.
+pub fn init_log() {
+    log::set_logger(&TEE_LOGGER).expect("init_log");
+    log::set_max_level(log::LevelFilter::Info);
+}
+
+/// Newest-last tail of recent log records, oldest dropped past the cap.
+pub fn log_tail() -> String {
+    LOG_TAIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Wi-Fi radio on/off state for the rotary double-click RF-EMI A/B test.
@@ -601,6 +675,13 @@ unsafe extern "C" fn ota_status_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+/// GET /log — newest-last tail of the log ring; headless UART substitute.
+unsafe extern "C" fn logtail_get(req: *mut httpd_req_t) -> esp_err_t {
+    let body = log_tail();
+    httpd_resp_set_type(req, c"text/plain".as_ptr());
+    httpd_resp_send(req, body.as_ptr().cast(), body.len() as isize)
+}
+
 /// GET /stats — render telemetry for targets with no serial console.
 /// Zeros until the audio task's first monitor window publishes.
 unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
@@ -702,7 +783,7 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         }
     }
     let body = format!(
-        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{},\"iram\":{},\"psram\":{},\"nvs\":[{},{},{},{},{},{}],\"nvsse\":{},\"nvsle\":{},\"keys\":\"{}\",\"fs\":\"{}\"}}",
+        "{{\"avg\":{},\"worst\":{},\"lates\":{},\"voices\":{},\"cap\":{},\"block\":{},\"up\":{},\"rst\":{},\"rst_s\":\"{}\",\"pr\":{},\"blk\":{},\"stg\":{},\"iram\":{},\"psram\":{},\"xerr\":{},\"mdrp\":{},\"cdrp\":{},\"rtdr\":{},\"nvs\":[{},{},{},{},{},{}],\"nvsse\":{},\"nvsle\":{},\"keys\":\"{}\",\"fs\":\"{}\"}}",
         avg,
         worst,
         lates,
@@ -717,6 +798,10 @@ unsafe extern "C" fn stats_get(req: *mut httpd_req_t) -> esp_err_t {
         control::loop_stage(),
         esp_idf_sys::esp_get_free_internal_heap_size(),
         esp_idf_sys::heap_caps_get_free_size(esp_idf_sys::MALLOC_CAP_SPIRAM),
+        control::tx_errors(),
+        control::dropped_events(),
+        control::cmd_drops(),
+        control::dropped_rt_bytes(),
         nvs_rc,
         nvs.used_entries,
         nvs.free_entries,
@@ -953,7 +1038,7 @@ unsafe extern "C" fn bin_post(req: *mut httpd_req_t) -> esp_err_t {
     let (status, json) = if is_sample {
         app().and_then(|a| a.sample_handler).unwrap()(uri, &body)
     } else {
-        app().and_then(|a| a.syx_handler).unwrap()(&body)
+        app().and_then(|a| a.syx_handler).unwrap()(uri, &body)
     };
     let status_str = match status {
         200 => c"200 OK",
@@ -1061,6 +1146,10 @@ fn mount_spiffs() {
 }
 
 pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
+
+    // Render-liveness watchdog — one thread for every consumer; it only
+    // reboots once the audio task has produced a block and then stopped.
+    crate::liveness::start();
 
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
@@ -1278,6 +1367,12 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/stats".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(stats_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/log".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(logtail_get),
                 ..Default::default()
             },
             httpd_uri_t {

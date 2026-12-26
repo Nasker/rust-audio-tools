@@ -19,4 +19,4 @@ pub use dx7::{
 };
 pub use engine::{FmEngine, FmParam};
 pub use presets::{factory_bank, FmPreset, OpParams};
-pub use syx::{fm_preset_to_dx7, parse_syx, SyxError, LEGACY_ALG_FLAGS};
+pub use syx::{fm_preset_to_dx7, pack_voice, parse_syx, unpack_voice, SyxError, LEGACY_ALG_FLAGS};
