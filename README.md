@@ -13,6 +13,10 @@ backends, user interfaces, transport and lifecycle management.
 | --- | --- |
 | `rinsynth-model` | Synth events and types, parameter specifications, preset schema, modulation definitions and factory presets |
 | `rinsynth-dsp` | Oscillators, envelopes, filters, distortion, chorus, delay, reverb, arpeggiator, desktop voice engine and static-dispatch embedded engine |
+| `rinsynth-fw` | Host-testable firmware framework — shared audio consts, BlockRenderer, CPU governor, control queues and state, MIDI input decode, USB-role policy, OLED navigation |
+| `rinsynth-esp32-hw` | ESP32-S3 adapters — SH1106 OLED, encoder/buttons, WS2812, Wi-Fi SoftAP+STA + HTTP/WS web stack with captive DNS/mDNS, USB-MIDI host + TinyUSB device, OTA streaming, `/log` ring + liveness watchdog. ESP-only, workspace-excluded |
+| `rinsynth-fm` | 6-operator DX7-style FM engine — full Dx7Voice (32 algorithms, per-op EG/key scaling, pitch EG, LFO), SysEx parse + 128-byte packed voice codec, factory bank |
+| `rinsynth-drum` | Drum machine engine — 12 parts (model or sample engine), TPT channel strip, 3-slot routable send FX, step sequencer with external-clock sync |
 
 The DSP crate depends on the model crate. Some components are still coupled to
 RinSynth's synth model; moving them here does not make every API synth-independent.
@@ -34,9 +38,15 @@ Projects/
 │   ├── Cargo.toml
 │   └── crates/
 │       ├── rinsynth-model/
-│       └── rinsynth-dsp/
+│       ├── rinsynth-dsp/
+│       ├── rinsynth-fw/
+│       ├── rinsynth-esp32-hw/
+│       ├── rinsynth-fm/
+│       └── rinsynth-drum/
 ├── RustInSynth/
-└── rinsynth-esp32/
+├── rinsynth-esp32/         subtractive firmware
+├── rinsynth-fm-esp32/      DX7-style FM firmware
+└── rinsynth-drum-esp32/    drum machine firmware
 ```
 
 Use a stable Rust toolchain for host development. DSP tests use Plotters and its
