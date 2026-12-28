@@ -7,6 +7,7 @@
 pub mod display;
 pub mod input;
 pub mod liveness;
+pub mod midi_map_store;
 pub mod ota;
 pub mod status;
 pub mod usb_device_midi;

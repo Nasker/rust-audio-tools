@@ -7,5 +7,6 @@
 pub mod audio;
 pub mod control;
 pub mod midi_input;
+pub mod midi_map;
 pub mod ui_navigation;
 pub mod usb_role;

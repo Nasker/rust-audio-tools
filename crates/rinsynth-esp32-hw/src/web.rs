@@ -10,6 +10,7 @@
 //!   and preset changes over `/ws` (with `/cmd` HTTP fallback).
 
 use std::ffi::{CStr, CString};
+use std::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use esp_idf_hal::modem::Modem;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
@@ -27,7 +28,8 @@ use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::{Mutex, OnceLock};
 
-use rinsynth_fw::control;
+use crate::midi_map_store;
+use rinsynth_fw::{control, midi_map};
 use rinsynth_fw::usb_role::UsbRole;
 
 const AP_IP: [u8; 4] = [192, 168, 71, 1];
@@ -630,7 +632,11 @@ unsafe extern "C" fn cmd_get(req: *mut httpd_req_t) -> esp_err_t {
 /// the transfer itself, never starve it.
 unsafe extern "C" fn ota_post(req: *mut httpd_req_t) -> esp_err_t {
     let expected = (*req).content_len;
-    if crate::ota::begin(expected).is_err() {
+    let started = {
+        let _flash = midi_map_store::flash_guard();
+        crate::ota::begin(expected)
+    };
+    if started.is_err() {
         httpd_resp_send_err(
             req,
             httpd_err_code_t_HTTPD_400_BAD_REQUEST,
@@ -898,6 +904,84 @@ fn start_ws_watchdog() {
         });
 }
 
+unsafe extern "C" fn ws_text_work(arg: *mut core::ffi::c_void) {
+    let mut job = Box::from_raw(arg.cast::<(i32, Vec<u8>)>());
+    let (fd, payload) = &mut *job;
+    let hd = HTTPD_HANDLE.load(Ordering::Acquire) as httpd_handle_t;
+    if hd.is_null()
+        || httpd_ws_get_fd_info(hd, *fd) != httpd_ws_client_info_t_HTTPD_WS_CLIENT_WEBSOCKET
+    {
+        return;
+    }
+    let mut frame: httpd_ws_frame_t = core::mem::zeroed();
+    frame.final_ = true;
+    frame.type_ = httpd_ws_type_t_HTTPD_WS_TYPE_TEXT;
+    frame.payload = payload.as_mut_ptr();
+    frame.len = payload.len();
+    let _ = httpd_ws_send_frame_async(hd, *fd, &mut frame);
+}
+
+fn broadcast_midi_text(text: &str) {
+    let hd = HTTPD_HANDLE.load(Ordering::Acquire) as httpd_handle_t;
+    if hd.is_null() {
+        return;
+    }
+    let mut fds = [0i32; MAX_HTTPD_SESSIONS];
+    let mut n = fds.len();
+    unsafe {
+        if httpd_get_client_list(hd, &mut n, fds.as_mut_ptr()) != ESP_OK {
+            return;
+        }
+        for &fd in &fds[..n.min(fds.len())] {
+            if httpd_ws_get_fd_info(hd, fd) != httpd_ws_client_info_t_HTTPD_WS_CLIENT_WEBSOCKET {
+                continue;
+            }
+            let job = Box::into_raw(Box::new((fd, text.as_bytes().to_vec())));
+            if httpd_queue_work(hd, Some(ws_text_work), job.cast()) != ESP_OK {
+                drop(Box::from_raw(job));
+            }
+        }
+    }
+}
+
+fn start_ws_midi_pusher() {
+    if let Err(e) = midi_map_store::spawn_core0(c"ws_midi", 4096, || {
+        let Some(mut receiver) = midi_map::feedback_receiver() else { return };
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            if let Some((src, value)) = midi_map::take_learn() {
+                broadcast_midi_text(&format!(
+                    "ml:{{\"k\":{},\"c\":{},\"n\":{},\"v\":{value}}}",
+                    src.kind as u8, src.channel, src.number
+                ));
+            }
+            let mut values = [(0, 0.0); 32];
+            let mut count = 0;
+            for _ in 0..64 {
+                let Some(item) = receiver.pop() else { break };
+                if let Some((_, norm)) = values[..count].iter_mut().find(|x| x.0 == item.target) {
+                    *norm = item.norm;
+                } else if count < values.len() {
+                    values[count] = (item.target, item.norm);
+                    count += 1;
+                }
+            }
+            if count != 0 {
+                let mut text = String::from("mv:");
+                for (i, (target, norm)) in values[..count].iter().enumerate() {
+                    if i != 0 {
+                        text.push(';');
+                    }
+                    let _ = write!(text, "{target}={norm:.3}");
+                }
+                broadcast_midi_text(&text);
+            }
+        }
+    }) {
+        log::warn!("web: could not start MIDI feedback thread: {e}");
+    }
+}
+
 unsafe extern "C" fn ws_get(req: *mut httpd_req_t) -> esp_err_t {
     if (*req).method == http_method_HTTP_GET as i32 {
         return ESP_OK; // completes the WebSocket handshake
@@ -1073,6 +1157,60 @@ unsafe extern "C" fn dpreset_get(req: *mut httpd_req_t) -> esp_err_t {
     httpd_resp_send(req, body.as_ptr() as *const _, body.len() as isize)
 }
 
+unsafe fn midimap_response(req: *mut httpd_req_t, reply: Result<String, &'static str>) -> esp_err_t {
+    let (status, body) = match reply {
+        Ok(body) => (c"200 OK", body),
+        Err(err) => (c"400 Bad Request", format!("{{\"ok\":false,\"err\":\"{err}\"}}")),
+    };
+    httpd_resp_set_status(req, status.as_ptr());
+    httpd_resp_set_type(req, c"application/json".as_ptr());
+    httpd_resp_send(req, body.as_ptr().cast(), body.len() as isize)
+}
+
+unsafe extern "C" fn midimap_get(req: *mut httpd_req_t) -> esp_err_t {
+    let uri = CStr::from_ptr((*req).uri.as_ptr()).to_str().unwrap_or("");
+    let query = uri.split_once('?').map_or("", |(_, q)| q);
+    let name = query_param(query, "n").unwrap_or("");
+    let reply = match query_param(query, "op") {
+        None => Ok(midi_map_store::state_json()),
+        Some("learn") => {
+            let on = query_param(query, "on") == Some("1");
+            midi_map::set_learning(on);
+            Ok(format!("{{\"ok\":true,\"learning\":{on}}}"))
+        }
+        Some("load") => midi_map_store::load_layout(name),
+        Some("save") => midi_map_store::save_layout(name),
+        Some("del") => midi_map_store::delete_layout(name),
+        Some("clear") => {
+            midi_map_store::clear_live();
+            Ok(midi_map_store::state_json())
+        }
+        _ => Err("unknown MIDI map operation"),
+    };
+    midimap_response(req, reply)
+}
+
+unsafe extern "C" fn midimap_post(req: *mut httpd_req_t) -> esp_err_t {
+    let len = (*req).content_len;
+    if len > 8192 {
+        return midimap_response(req, Err("MIDI map body too large"));
+    }
+    let mut bytes = vec![0_u8; len];
+    let mut offset = 0;
+    while offset < len {
+        let n = httpd_req_recv(req, bytes[offset..].as_mut_ptr().cast(), len - offset);
+        if n <= 0 {
+            return midimap_response(req, Err("incomplete MIDI map body"));
+        }
+        offset += n as usize;
+    }
+    let reply = std::str::from_utf8(&bytes)
+        .map_err(|_| "invalid MIDI map UTF-8")
+        .and_then(midi_map_store::update_live)
+        .map(|n| format!("{{\"ok\":true,\"n\":{n}}}"));
+    midimap_response(req, reply)
+}
+
 // Shared shell assets — the web chrome every firmware page links to (same
 // visual identity; the device page only carries its tab content + theme vars).
 unsafe extern "C" fn asset_get(req: *mut httpd_req_t) -> esp_err_t {
@@ -1154,6 +1292,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
     let sysloop = EspSystemEventLoop::take()?;
     let nvs = EspDefaultNvsPartition::take()?;
     mount_spiffs();
+    midi_map_store::load_boot_layout();
     let mut wifi = EspWifi::new(modem, sysloop, Some(nvs))?;
     wifi.set_configuration(&WifiConfig::AccessPoint(ap_config()))?;
     wifi.start()?;
@@ -1265,6 +1404,7 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
         esp!(httpd_start(&mut srv, &cfg))?;
         HTTPD_HANDLE.store(srv as usize, Ordering::Release);
         start_ws_watchdog();
+        start_ws_midi_pusher();
 
         let uris = [
             httpd_uri_t {
@@ -1367,6 +1507,18 @@ pub fn start(modem: Modem<'static>) -> anyhow::Result<()> {
                 uri: c"/stats".as_ptr(),
                 method: http_method_HTTP_GET,
                 handler: Some(stats_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/midimap".as_ptr(),
+                method: http_method_HTTP_GET,
+                handler: Some(midimap_get),
+                ..Default::default()
+            },
+            httpd_uri_t {
+                uri: c"/midimap".as_ptr(),
+                method: http_method_HTTP_POST,
+                handler: Some(midimap_post),
                 ..Default::default()
             },
             httpd_uri_t {

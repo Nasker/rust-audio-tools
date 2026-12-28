@@ -5,6 +5,7 @@
 //! shares identical note, CC, program-change and clock semantics.
 
 use crate::control;
+use crate::midi_map::{self, MidiSource, SourceKind};
 use rinsynth_model::event::SynthEvent;
 
 // USB-MIDI Code Index Numbers (low nibble of packet byte 0)
@@ -21,11 +22,11 @@ const CC_PRESET_SELECT: u8 = 70;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiMessage {
-    NoteOn { note: u8, velocity: u8 },
-    NoteOff { note: u8 },
-    Control { cc: u8, value: u8 },
-    ProgramChange(u8),
-    PitchBend(u16),
+    NoteOn { channel: u8, note: u8, velocity: u8 },
+    NoteOff { channel: u8, note: u8 },
+    Control { channel: u8, cc: u8, value: u8 },
+    ProgramChange { channel: u8, program: u8 },
+    PitchBend { channel: u8, value: u16 },
     /// Timing Clock (0xF8, 24 PPQN).
     Clock,
     /// Transport: Start (0xFA) / Continue (0xFB) / Stop (0xFC).
@@ -51,12 +52,13 @@ pub fn decode_usb_packet(p: [u8; 4]) -> Option<MidiMessage> {
             _ => {}
         }
     }
+    let channel = status & 0x0F;
     Some(match cin {
-        CIN_NOTE_ON if d2 > 0 => MidiMessage::NoteOn { note: d1, velocity: d2 },
-        CIN_NOTE_ON | CIN_NOTE_OFF => MidiMessage::NoteOff { note: d1 },
-        CIN_CONTROL => MidiMessage::Control { cc: d1, value: d2 },
-        CIN_PROGRAM => MidiMessage::ProgramChange(d1),
-        CIN_PITCH_BEND => MidiMessage::PitchBend(((d2 as u16) << 7) | d1 as u16),
+        CIN_NOTE_ON if d2 > 0 => MidiMessage::NoteOn { channel, note: d1, velocity: d2 },
+        CIN_NOTE_ON | CIN_NOTE_OFF => MidiMessage::NoteOff { channel, note: d1 },
+        CIN_CONTROL => MidiMessage::Control { channel, cc: d1, value: d2 },
+        CIN_PROGRAM => MidiMessage::ProgramChange { channel, program: d1 },
+        CIN_PITCH_BEND => MidiMessage::PitchBend { channel, value: ((d2 as u16) << 7) | d1 as u16 },
         _ => return None,
     })
 }
@@ -118,7 +120,19 @@ impl Default for ClockTracker {
 /// Apply one decoded message to the transport-neutral control layer.
 /// Each input adapter owns its own `ClockTracker`.
 pub fn dispatch(msg: MidiMessage, clock: &mut ClockTracker, now_us: i64) {
-    let ev = match msg {
+    if midi_map::is_learning() {
+        let capture = match msg {
+            MidiMessage::Control { channel, cc, value } => Some((SourceKind::Cc, channel, cc, value)),
+            MidiMessage::NoteOn { channel, note, velocity } => Some((SourceKind::Note, channel, note, velocity)),
+            MidiMessage::PitchBend { channel, value } => Some((SourceKind::PitchBend, channel, 0, (value >> 7) as u8)),
+            _ => None,
+        };
+        if let Some((kind, channel, number, value)) = capture {
+            midi_map::record_learn(MidiSource { kind, channel: channel + 1, number }, value);
+            return;
+        }
+    }
+    let (ev, channel) = match msg {
         MidiMessage::Clock => {
             if let Some(bpm) = clock.tick(now_us) {
                 control::set_clock_bpm(bpm);
@@ -138,21 +152,21 @@ pub fn dispatch(msg: MidiMessage, clock: &mut ClockTracker, now_us: i64) {
             control::push_rt_byte(0xFC);
             return;
         }
-        MidiMessage::ProgramChange(prog) => {
-            control::record_program_change(prog);
+        MidiMessage::ProgramChange { program, .. } => {
+            control::record_program_change(program);
             return;
         }
-        MidiMessage::NoteOn { note, velocity } => SynthEvent::note_on_midi(note, velocity),
-        MidiMessage::NoteOff { note } => SynthEvent::note_off(note),
-        MidiMessage::Control { cc, value } => {
+        MidiMessage::NoteOn { channel, note, velocity } => (SynthEvent::note_on_midi(note, velocity), channel),
+        MidiMessage::NoteOff { channel, note } => (SynthEvent::note_off(note), channel),
+        MidiMessage::Control { channel, cc, value } => {
             if cc == CC_PRESET_SELECT {
                 control::set_program_change(value);
             }
-            SynthEvent::control_change(cc, value)
+            (SynthEvent::control_change(cc, value), channel)
         }
-        MidiMessage::PitchBend(v) => SynthEvent::pitch_bend_midi(v),
+        MidiMessage::PitchBend { channel, value } => (SynthEvent::pitch_bend_midi(value), channel),
     };
-    control::push_midi_event(ev);
+    control::push_midi_event_ch(ev, channel + 1);
 }
 
 #[cfg(test)]
@@ -162,28 +176,28 @@ mod tests {
     #[test]
     fn decodes_channel_voice_packets() {
         assert_eq!(
-            decode_usb_packet([0x09, 0x90, 60, 100]),
-            Some(MidiMessage::NoteOn { note: 60, velocity: 100 })
+            decode_usb_packet([0x09, 0x93, 60, 100]),
+            Some(MidiMessage::NoteOn { channel: 3, note: 60, velocity: 100 })
         );
         assert_eq!(
             decode_usb_packet([0x09, 0x90, 60, 0]),
-            Some(MidiMessage::NoteOff { note: 60 })
+            Some(MidiMessage::NoteOff { channel: 0, note: 60 })
         );
         assert_eq!(
-            decode_usb_packet([0x08, 0x80, 60, 64]),
-            Some(MidiMessage::NoteOff { note: 60 })
+            decode_usb_packet([0x08, 0x8F, 60, 64]),
+            Some(MidiMessage::NoteOff { channel: 15, note: 60 })
         );
         assert_eq!(
-            decode_usb_packet([0x0B, 0xB0, 74, 127]),
-            Some(MidiMessage::Control { cc: 74, value: 127 })
+            decode_usb_packet([0x0B, 0xB2, 74, 127]),
+            Some(MidiMessage::Control { channel: 2, cc: 74, value: 127 })
         );
         assert_eq!(
-            decode_usb_packet([0x0C, 0xC0, 5, 0]),
-            Some(MidiMessage::ProgramChange(5))
+            decode_usb_packet([0x0C, 0xC7, 5, 0]),
+            Some(MidiMessage::ProgramChange { channel: 7, program: 5 })
         );
         assert_eq!(
-            decode_usb_packet([0x0E, 0xE0, 0x00, 0x40]),
-            Some(MidiMessage::PitchBend(8192))
+            decode_usb_packet([0x0E, 0xE5, 0x00, 0x40]),
+            Some(MidiMessage::PitchBend { channel: 5, value: 8192 })
         );
     }
 

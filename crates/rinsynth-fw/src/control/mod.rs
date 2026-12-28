@@ -16,10 +16,20 @@ use rinsynth_model::event::{SynthEvent, SynthEventKind};
 pub use state::*;
 
 const EVENT_RING_CAP: usize = 128;
-static EVENTS: Queue<SynthEvent, EVENT_RING_CAP> = Queue::new(SynthEvent {
-    kind: SynthEventKind::NoteOff,
-    note: 0,
-    velocity: 0.0,
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedEvent {
+    pub event: SynthEvent,
+    pub channel: u8,
+}
+
+static EVENTS: Queue<RoutedEvent, EVENT_RING_CAP> = Queue::new(RoutedEvent {
+    event: SynthEvent {
+        kind: SynthEventKind::NoteOff,
+        note: 0,
+        velocity: 0.0,
+    },
+    channel: 0,
 });
 static SEEN: AtomicBool = AtomicBool::new(false);
 static EVENT_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -43,10 +53,20 @@ pub fn rt_receiver() -> Option<RtReceiver> {
     RT_QUEUE.take_consumer()
 }
 
-pub type EventReceiver = Consumer<'static, SynthEvent, EVENT_RING_CAP>;
+pub struct EventReceiver(Consumer<'static, RoutedEvent, EVENT_RING_CAP>);
+
+impl EventReceiver {
+    pub fn pop(&mut self) -> Option<SynthEvent> {
+        self.pop_routed().map(|r| r.event)
+    }
+
+    pub fn pop_routed(&mut self) -> Option<RoutedEvent> {
+        self.0.pop()
+    }
+}
 
 pub fn event_receiver() -> Option<EventReceiver> {
-    EVENTS.take_consumer()
+    EVENTS.take_consumer().map(EventReceiver)
 }
 
 pub fn dropped_events() -> usize {
@@ -64,16 +84,20 @@ pub fn dropped_rt_bytes() -> usize {
 pub fn push_event(ev: SynthEvent) {
     SEEN.store(true, Ordering::Relaxed);
     EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-    EVENTS.push(ev);
+    EVENTS.push(RoutedEvent { event: ev, channel: 0 });
 }
 
 /// USB traffic cancels the demo on NoteOn only; browser input cancels on any event.
 pub fn push_midi_event(ev: SynthEvent) {
+    push_midi_event_ch(ev, 0);
+}
+
+pub fn push_midi_event_ch(ev: SynthEvent, channel: u8) {
     if matches!(ev.kind, SynthEventKind::NoteOn) {
         SEEN.store(true, Ordering::Relaxed);
     }
     EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-    EVENTS.push(ev);
+    EVENTS.push(RoutedEvent { event: ev, channel });
 }
 
 pub fn record_program_change(prog: u8) {
@@ -125,6 +149,10 @@ mod tests {
         assert_eq!(event_count(), 3);
         assert_eq!(receiver.pop().unwrap().note, 60);
         assert_eq!(receiver.pop().unwrap().note, 61);
+        push_midi_event_ch(SynthEvent::note_on_midi(62, 127), 16);
+        let routed = receiver.pop_routed().unwrap();
+        assert_eq!(routed.channel, 16);
+        assert_eq!(routed.event.note, 62);
         assert!(receiver.pop().is_none());
         set_clock_bpm(120.0);
         set_clock_bpm(132.5);
